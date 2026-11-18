@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.solarbiscuit.freshcit.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "freshcit.refmap.json",
+  "client": [
+    "BlockModelAccessor",
+    "ElytraLayerMixin",
+    "ElytraSlotCompatMixin",
+    "HumanoidArmorLayerMixin",
+    "ItemMixin",
+    "ItemRendererMixin",
+    "ItemStackMixin",
+    "ModelBakeryMixin",
+    "ModelManagerMixin",
+    "RenderBuffersAccessor",
+    "SpriteResourceLoaderMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

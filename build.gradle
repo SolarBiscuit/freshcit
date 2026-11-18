@@ -1,0 +1,136 @@
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+    id 'org.spongepowered.mixin' version '0.7.38'
+}
+
+group = mod_group_id
+version = "${mod_version}-mc${minecraft_version}-forge"
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+// ./gradlew runClient -PselfTest: renders a grid of CIT test items off-screen after load and writes run/freshcit-selftest.png
+def selfTest = project.hasProperty('selfTest')
+
+minecraft {
+    mappings channel: mapping_channel, version: mapping_version
+    copyIdeResources = true
+
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', ''
+            property 'forge.logging.console.level', 'info'
+            property 'mixin.env.remapRefMap', 'true'
+            property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
+            if (selfTest) {
+                property 'freshcit.selftest', 'true'
+            }
+            // ./gradlew runClient -Pbench=<label>: writes run/bench-<label>.txt (see dev/Bench).
+            if (project.hasProperty('bench')) {
+                property 'freshcit.bench', project.property('bench')
+            }
+            // -Pjfr: Java Flight Recorder (allocation profiling) to run/bench.jfr
+            if (project.hasProperty('jfr')) {
+                jvmArgs '-XX:StartFlightRecording=filename=bench.jfr,settings=profile,dumponexit=true'
+            }
+            // -PnoFreshCit: FreshCIT's mixins are not loaded, so the run behaves as if the mod were absent (bench baselines).
+            if (!project.hasProperty('noFreshCit')) {
+                args '--mixin.config', "${mod_id}.mixins.json"
+            }
+
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+
+        client {
+        }
+
+        // Checks the jar is inert on a dedicated server (it is client only). Uses its own folder.
+        server {
+            workingDirectory project.file('run-server')
+            args '--nogui'
+        }
+    }
+}
+
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    // The --mixin.config run argument is added per run above, so baselines can leave it out.
+}
+
+repositories {
+    // libs/ holds third-party mod jars used only in dev runs (never bundled).
+    flatDir {
+        dirs 'libs'
+    }
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // ./gradlew runClient -PwithModernFix: test against ModernFix dynamic resources (the RatPack setting).
+    if (project.hasProperty('withModernFix')) {
+        runtimeOnly fg.deobf('local:modernfix-forge:5.27.89+mc1.20.1')
+    }
+    // ./gradlew runClient -PwithCitReforged -PnoFreshCit: the CIT Reforged ratpatch jar from libs/, for comparisons.
+    if (project.hasProperty('withCitReforged')) {
+        runtimeOnly fg.deobf("local:citreforged-mc1.20.1:${project.findProperty('reforgedVersion') ?: '1.0.5-ratpatch'}")
+    }
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    var replaceProperties = [
+            minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
+            forge_version: forge_version, forge_version_range: forge_version_range,
+            loader_version_range: loader_version_range,
+            mod_id: mod_id, mod_name: mod_name, mod_license: mod_license, mod_version: mod_version,
+            mod_authors: mod_authors, mod_description: mod_description,
+    ]
+    inputs.properties replaceProperties
+
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties + [project: project]
+    }
+}
+
+tasks.named('jar', Jar).configure {
+    from('LICENSE') {
+        rename { "LICENSE_${mod_id}" }
+    }
+    from('NOTICE') {
+        rename { "NOTICE_${mod_id}" }
+    }
+    // The self-test renderer is a dev tool; release jars never contain it.
+    if (!selfTest) {
+        exclude 'com/solarbiscuit/freshcit/dev/**'
+    }
+    manifest {
+        attributes([
+                'Specification-Title'     : mod_id,
+                'Specification-Vendor'    : mod_authors,
+                'Specification-Version'   : '1',
+                'Implementation-Title'    : mod_name,
+                'Implementation-Version'  : mod_version,
+                'Implementation-Vendor'   : mod_authors,
+                'MixinConfigs'            : "${mod_id}.mixins.json",
+        ])
+    }
+    entryCompression = ZipEntryCompression.DEFLATED
+    finalizedBy 'reobfJar'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    // Line numbers stay for crash reports; local variable tables are dropped to keep the jar small.
+    options.debugOptions.debugLevel = 'source,lines'
+}
