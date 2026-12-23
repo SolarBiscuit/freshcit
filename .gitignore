@@ -98,3 +98,8 @@ run-server/
 /.claude/settings.local.json
 /.claude/worktrees/
 /.claude/scratch/
+
+# Local-only notes, tools and source dumps (untracked 2026-12-16; kept on disk)
+/MODPAGE.md
+/docs/
+/tools/
