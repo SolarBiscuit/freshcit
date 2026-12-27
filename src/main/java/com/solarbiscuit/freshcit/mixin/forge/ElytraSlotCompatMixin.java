@@ -1,4 +1,4 @@
-package com.solarbiscuit.freshcit.mixin;
+package com.solarbiscuit.freshcit.mixin.forge;
 
 import com.solarbiscuit.freshcit.CitManager;
 import net.minecraft.resources.ResourceLocation;

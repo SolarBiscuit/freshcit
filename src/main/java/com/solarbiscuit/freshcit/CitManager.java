@@ -1,12 +1,14 @@
 package com.solarbiscuit.freshcit;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.solarbiscuit.freshcit.compat.ItemData;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.block.model.BlockModel;
 import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.Direction;
-import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.server.packs.resources.ResourceManager;
@@ -16,12 +18,9 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
-import net.minecraftforge.client.event.ModelEvent;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.event.TickEvent;
-import net.minecraftforge.eventbus.api.IEventBus;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +28,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 /**
  * Owns the active CITs and answers "which CIT applies to this stack". Lookups are cached on the stack (see
@@ -104,13 +104,13 @@ public final class CitManager {
     }
 
     /**
-     * Per-stack lookup cache. Results stay valid while the stack keeps the same tag object and count, for at most
-     * {@link #REFRESH_TICKS} (in-place NBT edits on client stacks are rare; server updates arrive as new stacks).
+     * Per-stack lookup cache. Results stay valid while the stack keeps the same data (see {@link ItemData#key}) and count, for
+     * at most {@link #REFRESH_TICKS} (in-place NBT edits on client stacks are rare; server updates arrive as new stacks).
      * Holds indices, not CIT objects, so stale stacks never keep old baked models alive.
      */
     public static final class StackCache {
-        int generation, count, expires;
-        CompoundTag tag;
+        int generation, count, expires, version;
+        Object data;
         int item = UNSET, armor = UNSET, elytra = UNSET;
         boolean glintsSet;
         Cit[] glints; // enchantment CITs only reference small, reload-shared glint styles
@@ -122,49 +122,107 @@ public final class CitManager {
     public static int ticks;
 
     private static volatile CompletableFuture<CitLoader.Result> pending;
+    private static ResourceManager pendingFor;
     private static volatile State baked;
     private static final Ctx RENDER_CTX = new Ctx();
     private static boolean renderCtxBusy;
+
+    /** What the last bake found, for {@link #report}. */
+    private record Bake(int skipped, int modelsFailed, Map<String, List<String>> missing) {}
+
+    private static volatile Bake lastBake = new Bake(0, 0, Map.of());
 
     public static State state() {
         return state;
     }
 
-    static void init(IEventBus modBus) {
-        modBus.addListener((ModelEvent.RegisterAdditional e) -> {
-            CitLoader.Result r = result(null);
-            if (r != null) r.roots.forEach(e::register);
-        });
-        modBus.addListener((ModelEvent.ModifyBakingResult e) -> {
-            CitLoader.Result r = result(null);
-            if (r == null) return;
-            Map<ResourceLocation, BakedModel> models = e.getModels();
-            Map<String, List<String>> missing = new LinkedHashMap<>();
-            for (Cit c : r.cits) {
-                if (c.type != Cit.ITEM) continue;
-                // With ModernFix dynamic resources this bakes on demand; otherwise it was baked with the other top-level models.
-                BakedModel m = models.get(c.modelId);
-                if (m == null) FreshCIT.warn("Model for CIT {} failed to bake", c);
-                c.model = m;
-                int faces = missingFaces(m);
-                if (faces > 0) missing.computeIfAbsent(c.pack, k -> new ArrayList<>()).add(c.id.getPath() + " (" + faces + ")");
+    /** The CITs in use and what the last reload could not load, as numbers and names for automated tests. */
+    public static JsonObject report() {
+        State s = state;
+        Bake bake = lastBake;
+        JsonObject out = new JsonObject(), missing = new JsonObject();
+        out.addProperty("items", s.items.length);
+        out.addProperty("armor", s.armor.length);
+        out.addProperty("elytra", s.elytra.length);
+        out.addProperty("enchantments", s.glints.length);
+        out.addProperty("reloads", generation - 1);
+        out.addProperty("skipped", bake.skipped);
+        out.addProperty("models_failed", bake.modelsFailed);
+        int faces = 0;
+        for (Map.Entry<String, List<String>> e : bake.missing.entrySet()) {
+            JsonArray names = new JsonArray();
+            e.getValue().forEach(names::add);
+            missing.add(e.getKey(), names);
+            faces += names.size();
+        }
+        out.addProperty("models_missing_faces", faces);
+        out.add("missing_faces", missing);
+        return out;
+    }
+
+    // ------------------------------------------------------------------------------------------------ reloads, in calling order
+
+    /**
+     * ModelManager.reload start: read CITs in parallel with vanilla model and atlas loading. Called again for the same
+     * reload (Fabric's model plugin does), it returns the read already going on.
+     */
+    public static synchronized CompletableFuture<?> beginReload(ResourceManager rm, Executor executor) {
+        if (pending != null && pendingFor == rm) return pending;
+        pendingFor = rm;
+        return pending = CompletableFuture.supplyAsync(() -> CitLoader.load(rm), executor);
+    }
+
+    /** The current reload's CITs, waiting for them if needed. {@code rm} (when given) must be that reload's manager. */
+    static CitLoader.Result result(ResourceManager rm) {
+        CompletableFuture<CitLoader.Result> f = pending;
+        if (f == null) return null;
+        CitLoader.Result r = f.join();
+        return rm == null || r.rm == rm ? r : null;
+    }
+
+    /** Models the game has to load and bake besides its own: one per item CIT, under marker ids. */
+    public static Collection<ResourceLocation> rootModels() {
+        CitLoader.Result r = result(null);
+        return r == null ? List.of() : r.roots;
+    }
+
+    /** ModelBakery.loadBlockModel hook: our prepared models for marker ids. */
+    public static BlockModel unbaked(ResourceLocation id) {
+        if (!CitLoader.MARKER_NS.equals(id.getNamespace())) return null;
+        CitLoader.Result r = result(null);
+        return r == null ? null : r.models.get(id);
+    }
+
+    /** The bake is done: {@code models} gives the baked model of each id from {@link #rootModels}, or null if it failed. */
+    public static void baked(Function<ResourceLocation, BakedModel> models) {
+        CitLoader.Result r = result(null);
+        if (r == null) return;
+        Map<String, List<String>> missing = new LinkedHashMap<>();
+        int noModel = 0;
+        for (Cit c : r.cits) {
+            if (c.type != Cit.ITEM) continue;
+            BakedModel m = models.apply(c.modelId);
+            if (m == null) {
+                noModel++;
+                FreshCIT.warn("Model for CIT {} failed to bake", c);
             }
-            missing.forEach((pack, list) -> FreshCIT.warn("{}: {} CIT model(s) show the missing texture on some faces, "
-                    + "because the pack references textures it doesn't contain: {}", pack, list.size(), list));
-            baked = new State(r);
-            pending = null; // unbaked models are no longer needed
-        });
-        modBus.addListener((ModelEvent.BakingCompleted e) -> {
-            State s = baked;
-            baked = null;
-            if (s != null) apply(s);
-        });
-        MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent e) -> {
-            if (e.phase == TickEvent.Phase.START) clientTick();
-        });
-        MinecraftForge.EVENT_BUS.addListener((TickEvent.RenderTickEvent e) -> {
-            if (e.phase == TickEvent.Phase.START) Glint.resetFrame();
-        });
+            c.model = m;
+            int faces = missingFaces(m);
+            if (faces > 0) missing.computeIfAbsent(c.pack, k -> new ArrayList<>()).add(c.id.getPath() + " (" + faces + ")");
+        }
+        missing.forEach((pack, list) -> FreshCIT.warn("{}: {} CIT model(s) show the missing texture on some faces, "
+                + "because the pack references textures it doesn't contain: {}", pack, list.size(), list));
+        lastBake = new Bake(r.skipped, noModel, missing);
+        baked = new State(r);
+        pending = null; // unbaked models are no longer needed
+        pendingFor = null;
+    }
+
+    /** The reload reached the render thread: use the new CITs from here on. */
+    public static void activate() {
+        State s = baked;
+        baked = null;
+        if (s != null) apply(s);
     }
 
     /** Start of a client tick (also called by the dev benchmark to simulate ticks). */
@@ -188,26 +246,6 @@ public final class CitManager {
             // custom models may need block state data; nothing to report then
         }
         return n;
-    }
-
-    /** ModelManager.reload start: read CITs in parallel with vanilla model and atlas loading. */
-    public static void beginReload(ResourceManager rm, Executor executor) {
-        pending = CompletableFuture.supplyAsync(() -> CitLoader.load(rm), executor);
-    }
-
-    /** The current reload's CITs, waiting for them if needed. {@code rm} (when given) must be that reload's manager. */
-    static CitLoader.Result result(ResourceManager rm) {
-        CompletableFuture<CitLoader.Result> f = pending;
-        if (f == null) return null;
-        CitLoader.Result r = f.join();
-        return rm == null || r.rm == rm ? r : null;
-    }
-
-    /** ModelBakery.loadBlockModel hook: our prepared models for marker ids. */
-    public static BlockModel unbaked(ResourceLocation id) {
-        if (!CitLoader.MARKER_NS.equals(id.getNamespace())) return null;
-        CitLoader.Result r = result(null);
-        return r == null ? null : r.models.get(id);
     }
 
     private static void apply(State s) {
@@ -248,7 +286,7 @@ public final class CitManager {
         if (c == RENDER_CTX) renderCtxBusy = false;
     }
 
-    /** The stack's cache, with every result cleared if the stack (tag object, count), the CIT set or the refresh window changed. */
+    /** The stack's cache, with every result cleared if the stack (data, count), the CIT set or the refresh window changed. */
     private static StackCache cache(ItemStack stack) {
         Ext.Stack s = (Ext.Stack) (Object) stack;
         StackCache c = s.freshcit$cache();
@@ -256,11 +294,12 @@ public final class CitManager {
             c = new StackCache();
             s.freshcit$cache(c);
         }
-        CompoundTag tag = stack.getTag();
-        int count = stack.getCount();
-        if (c.generation != generation || c.tag != tag || c.count != count || ticks - c.expires >= 0) {
+        Object data = ItemData.key(stack);
+        int count = stack.getCount(), version = ItemData.version(data);
+        if (c.generation != generation || c.data != data || c.version != version || c.count != count || ticks - c.expires >= 0) {
             c.generation = generation;
-            c.tag = tag;
+            c.data = data;
+            c.version = version;
             c.count = count;
             c.expires = ticks + REFRESH_TICKS;
             c.item = c.armor = c.elytra = UNSET;
@@ -303,7 +342,7 @@ public final class CitManager {
         return cit == null ? null : cit.resolveModel(stack, level, entity, seed);
     }
 
-    /** Worn armor texture for a stack, or null to keep {@code vanilla} (the texture Forge/the armor item chose). */
+    /** Worn armor texture for a stack, or null to keep {@code vanilla} (the texture the game or the armor item chose). */
     public static ResourceLocation armorTexture(ItemStack stack, Entity entity, ResourceLocation vanilla) {
         Ext.ItemCits ext = (Ext.ItemCits) stack.getItem();
         Cit[] cits = ext.freshcit$armor();

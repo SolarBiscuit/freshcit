@@ -1,5 +1,7 @@
 package com.solarbiscuit.freshcit;
 
+import com.solarbiscuit.freshcit.compat.ItemData;
+import com.solarbiscuit.freshcit.compat.Mc;
 import net.minecraft.ChatFormatting;
 import net.minecraft.nbt.CollectionTag;
 import net.minecraft.nbt.CompoundTag;
@@ -13,10 +15,10 @@ import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.resources.ResourceLocation;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** A CIT condition, plus the parsers for every condition key. Parsers throw IllegalArgumentException on bad input. */
@@ -92,7 +94,7 @@ public interface Cond {
     }
 
     static String enchantmentId(String s) {
-        ResourceLocation id = ResourceLocation.tryParse(s);
+        ResourceLocation id = Mc.packId(s);
         if (id == null) throw new IllegalArgumentException("bad enchantment id " + s);
         return id.toString();
     }
@@ -134,51 +136,87 @@ public interface Cond {
         };
     }
 
-    /** nbt.path.to.tag=value with optional pattern:/ipattern:/regex:/iregex: prefixes. */
+    /**
+     * nbt.path.to.tag=value. The value may start with "!" (negate) and "raw:" (compare the SNBT text), then one of
+     * pattern:, ipattern:, regex:, iregex:, range: or exists:, as in OptiFine; otherwise it must be equal.
+     */
     static Cond nbt(String path, String value) {
         if (path == null || path.isEmpty()) throw new IllegalArgumentException("missing nbt path");
+        String[] parts = segments(path);
+        Nbt n = new Nbt(parts, value);
+        return c -> n.test(c.data.nbt(parts[0]));
+    }
+
+    /** components.id.path.to.tag=value (1.21): like nbt, inside one item component. "~" stands for "minecraft:". */
+    static Cond component(String path, String value) {
+        if (path == null || path.isEmpty()) throw new IllegalArgumentException("missing component name");
+        if (path.startsWith("~")) path = "minecraft:" + path.substring(1);
+        String[] parts = segments(path);
+        ResourceLocation id = ResourceLocation.tryParse(parts[0]);
+        if (id == null || !ItemData.knownComponent(id)) throw new IllegalArgumentException("unknown item component " + parts[0]);
+        Nbt n = new Nbt(Arrays.copyOfRange(parts, 1, parts.length), value);
+        return c -> n.test(c.data.component(id));
+    }
+
+    private static String[] segments(String path) {
         String[] parts = path.split("\\.");
         for (String p : parts)
-            if (p.isEmpty()) throw new IllegalArgumentException("empty nbt path segment");
-        Nbt n = new Nbt(parts, value);
-        return c -> n.walk(c.stack.getTag(), 0);
+            if (p.isEmpty()) throw new IllegalArgumentException("empty segment in " + path);
+        return parts;
     }
 
     final class Nbt {
+        private static final int EXACT = 0, PATTERN = 1, REGEX = 2, RANGE = 3, EXISTS = 4;
+
         private final String[] path;
-        private final String raw;
-        private final int mode; // 0 exact, 1 pattern, 2 ipattern, 3 regex
-        private final String glob;
+        private final boolean negate, snbt;
+        private final int mode;
+        private final String text; // the value without its prefixes
+        private final Glob glob;
         private final Pattern regex;
+        private final double[] range;
         private final Number number;
         private final CompoundTag compound;
         private final boolean codes; // the rule itself contains section-sign colour/format codes
 
         Nbt(String[] path, String value) {
             this.path = path;
-            String glob = null;
+            negate = value.startsWith("!");
+            if (negate) value = value.substring(1);
+            snbt = value.startsWith("raw:");
+            if (snbt) value = value.substring(4);
+            int mode = EXACT;
+            Glob glob = null;
             Pattern regex = null;
-            int mode = 0;
+            double[] range = null;
             if (value.startsWith("pattern:")) {
-                mode = 1;
-                glob = value.substring(8);
+                mode = PATTERN;
+                glob = new Glob(value = value.substring(8), false);
             } else if (value.startsWith("ipattern:")) {
-                mode = 2;
-                glob = value.substring(9).toLowerCase(Locale.ROOT);
+                mode = PATTERN;
+                glob = new Glob(value = value.substring(9), true);
             } else if (value.startsWith("regex:")) {
-                mode = 3;
-                regex = Pattern.compile(value.substring(6));
+                mode = REGEX;
+                regex = Pattern.compile(value = value.substring(6));
             } else if (value.startsWith("iregex:")) {
-                mode = 3;
-                regex = Pattern.compile(value.substring(7), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+                mode = REGEX;
+                regex = Pattern.compile(value = value.substring(7), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            } else if (value.startsWith("range:")) {
+                mode = RANGE;
+                range = numberRanges(value = value.substring(6));
+            } else if (value.startsWith("exists:")) {
+                mode = EXISTS;
+                value = value.substring(7).trim().toLowerCase(Locale.ROOT);
+                if (!value.equals("true") && !value.equals("false")) throw new IllegalArgumentException("bad exists: value " + value);
             }
-            this.raw = value;
+            this.text = value;
             this.mode = mode;
             this.glob = glob;
             this.regex = regex;
-            this.number = mode == 0 ? parseNumber(value) : null;
+            this.range = range;
+            this.number = mode == EXACT ? parseNumber(value) : null;
             CompoundTag compound = null;
-            if (mode == 0 && value.startsWith("{")) {
+            if (mode == EXACT && value.startsWith("{")) {
                 try {
                     compound = TagParser.parseTag(value);
                 } catch (Exception ignored) {
@@ -186,6 +224,39 @@ public interface Cond {
             }
             this.compound = compound;
             this.codes = value.indexOf('§') >= 0;
+        }
+
+        boolean test(Tag root) {
+            boolean match = walk(root, 0);
+            if (mode == EXISTS && text.equals("false")) match = !match;
+            return match != negate;
+        }
+
+        /** Like {@link Cond#ranges}, for any number; negative bounds are written in parentheses: "(-9)-(-5)". */
+        static double[] numberRanges(String value) {
+            String[] tokens = split(value);
+            if (tokens.length == 0) throw new IllegalArgumentException("empty range");
+            double[] out = new double[tokens.length * 2];
+            for (int i = 0; i < tokens.length; i++) {
+                Matcher m = RANGE_TOKEN.matcher(tokens[i]);
+                if (!m.matches()) throw new IllegalArgumentException("bad range " + tokens[i]);
+                String lo = m.group(1) != null ? m.group(1) : m.group(2), hi = m.group(4) != null ? m.group(4) : m.group(5);
+                boolean open = m.group(3) != null;
+                if (lo == null && hi == null) throw new IllegalArgumentException("bad range " + tokens[i]);
+                out[i * 2] = lo == null ? Double.NEGATIVE_INFINITY : Double.parseDouble(lo);
+                out[i * 2 + 1] = hi != null ? Double.parseDouble(hi) : open ? Double.POSITIVE_INFINITY : out[i * 2];
+                if (out[i * 2] > out[i * 2 + 1]) throw new IllegalArgumentException("bad range " + tokens[i]);
+            }
+            return out;
+        }
+
+        private static final String NUM = "\\d+(?:\\.\\d+)?";
+        private static final Pattern RANGE_TOKEN = Pattern.compile("(?:\\((-?" + NUM + ")\\)|(" + NUM + "))?(-)?(?:\\((-?" + NUM + ")\\)|(" + NUM + "))?");
+
+        private boolean inRange(double v) {
+            for (int i = 0; i < range.length; i += 2)
+                if (v >= range[i] && v <= range[i + 1]) return true;
+            return false;
         }
 
         private static Number parseNumber(String v) {
@@ -234,8 +305,11 @@ public interface Cond {
         }
 
         private boolean matches(Tag tag) {
+            if (mode == EXISTS) return true;
+            if (snbt) return matchesString(tag.toString());
             if (tag instanceof StringTag st) {
                 String s = st.getAsString();
+                if (mode == RANGE) return matchesString(s);
                 if (matchesString(s)) return true;
                 String[] text = JsonText.parse(s); // {plain, with section-sign codes}, or null when not JSON text
                 if (text != null && matchesString(text[0])) return true;
@@ -245,7 +319,8 @@ public interface Cond {
                 return plain.indexOf('§') >= 0 && matchesString(ChatFormatting.stripFormatting(plain));
             }
             if (tag instanceof NumericTag nt) {
-                if (mode != 0) return matchesString(String.valueOf(nt.getAsNumber()));
+                if (mode == RANGE) return inRange(nt.getAsDouble());
+                if (mode != EXACT) return matchesString(String.valueOf(nt.getAsNumber()));
                 if (number == null) return false;
                 Number v = nt.getAsNumber();
                 if (v instanceof Float) return nt.getAsFloat() == number.floatValue();
@@ -257,38 +332,67 @@ public interface Cond {
         }
 
         private boolean matchesNumber(int v) {
-            return number != null && number.doubleValue() == v || mode != 0 && matchesString(Integer.toString(v));
+            return switch (mode) {
+                case EXACT -> number != null && number.doubleValue() == v;
+                case RANGE -> inRange(v);
+                case EXISTS -> true;
+                default -> matchesString(Integer.toString(v));
+            };
         }
 
         private boolean matchesString(String s) {
             return switch (mode) {
-                case 0 -> raw.equals(s);
-                case 1 -> glob(glob, s, false);
-                case 2 -> glob(glob, s, true);
-                default -> regex.matcher(s).matches();
+                case EXACT -> text.equals(s);
+                case PATTERN -> glob.matches(s);
+                case REGEX -> regex.matcher(s).matches();
+                case RANGE -> {
+                    Number n = parseNumber(s.trim());
+                    yield n != null && inRange(n.doubleValue());
+                }
+                default -> true;
             };
         }
+    }
 
-        /** MCPatcher glob: * any run, ? any char, \ escapes. */
-        static boolean glob(String g, String s, boolean ignoreCase) {
-            return glob(g, 0, s, 0, ignoreCase);
+    /**
+     * MCPatcher glob: * any run, ? any char, \ escapes. Goes back to the latest * only, so many stars against a long
+     * lore line stay fast.
+     */
+    final class Glob {
+        private static final char ANY = 0, ONE = 1; // stand-ins for unescaped * and ?; neither occurs in item text
+        private final char[] p;
+        private final boolean ignoreCase;
+
+        Glob(String pattern, boolean ignoreCase) {
+            this.ignoreCase = ignoreCase;
+            if (ignoreCase) pattern = pattern.toLowerCase(Locale.ROOT);
+            StringBuilder b = new StringBuilder(pattern.length());
+            for (int i = 0; i < pattern.length(); i++) {
+                char c = pattern.charAt(i);
+                if (c == '\\' && i + 1 < pattern.length()) c = pattern.charAt(++i);
+                else if (c == '*') c = ANY;
+                else if (c == '?') c = ONE;
+                b.append(c);
+            }
+            p = b.toString().toCharArray();
         }
 
-        private static boolean glob(String g, int gi, String s, int si, boolean ic) {
-            for (; gi < g.length(); gi++, si++) {
-                char p = g.charAt(gi);
-                if (p == '*') {
-                    for (int k = si; k <= s.length(); k++)
-                        if (glob(g, gi + 1, s, k, ic)) return true;
-                    return false;
-                }
-                if (si >= s.length()) return false;
-                if (p == '?') continue;
-                if (p == '\\' && gi + 1 < g.length()) p = g.charAt(++gi);
-                char v = s.charAt(si);
-                if (p != v && !(ic && p == Character.toLowerCase(v))) return false;
+        boolean matches(String s) {
+            int pi = 0, si = 0, star = -1, from = 0;
+            while (si < s.length()) {
+                if (pi < p.length && p[pi] == ANY) {
+                    star = pi++;
+                    from = si;
+                } else if (pi < p.length && (p[pi] == ONE || p[pi] == (ignoreCase ? Character.toLowerCase(s.charAt(si)) : s.charAt(si)))) {
+                    pi++;
+                    si++;
+                } else if (star >= 0) {
+                    pi = star + 1;
+                    si = ++from;
+                } else return false;
             }
-            return si == s.length();
+            while (pi < p.length && p[pi] == ANY) pi++;
+            return pi == p.length;
         }
     }
 
@@ -313,7 +417,7 @@ public interface Cond {
             }
             String[] text;
             try {
-                Component c = Component.Serializer.fromJson(s);
+                Component c = Mc.text(s);
                 text = c == null ? null : new String[]{c.getString(), legacy(c)};
             } catch (RuntimeException e) {
                 text = null;
@@ -343,18 +447,5 @@ public interface Cond {
             }, Style.EMPTY);
             return b.toString();
         }
-
-        static void clear() {
-            synchronized (KEYS) {
-                java.util.Arrays.fill(KEYS, null);
-                java.util.Arrays.fill(VALUES, null);
-            }
-        }
-    }
-
-    static List<String> list(String value) {
-        List<String> out = new ArrayList<>();
-        for (String s : split(value)) out.add(s);
-        return out;
     }
 }

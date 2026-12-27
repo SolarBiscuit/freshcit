@@ -1,33 +1,21 @@
 package com.solarbiscuit.freshcit.dev;
 
-import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.solarbiscuit.freshcit.FreshCIT;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.TitleScreen;
-import net.minecraft.client.renderer.RenderBuffers;
-import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.entity.ItemRenderer;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.resources.model.BakedModel;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.network.chat.Component;
-import net.minecraft.nbt.StringTag;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.item.EnchantedBookItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.enchantment.Enchantment;
-import net.minecraft.world.item.enchantment.EnchantmentInstance;
-import net.minecraft.world.item.enchantment.Enchantments;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.event.TickEvent;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -46,17 +34,29 @@ import java.util.concurrent.CompletableFuture;
 public final class Bench {
     private static final com.sun.management.ThreadMXBean TMX = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     private static final Map<String, String> OUT = new LinkedHashMap<>();
-    private static final Set<BufferBuilder> SEEN = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final Set<Object> SEEN = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private static int tick, reloads;
     private static long reloadStart;
     private static CompletableFuture<Void> reload;
     private static final List<Double> RELOAD_MS = new ArrayList<>();
     private static long sink;
+    /** -PbenchQuick: only the render grids, no per-call figures and no reloads (about a minute per launch, start included). */
+    private static final boolean QUICK = Boolean.getBoolean("freshcit.bench.quick");
 
     public static void init() {
-        MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent e) -> {
-            if (e.phase == TickEvent.Phase.END) step(Minecraft.getInstance());
-        });
+        // Not FreshCIT's own tick hook: baseline runs (-PwithoutMod) leave its mixins out.
+        Thread timer = new Thread(() -> {
+            try {
+                while (true) {
+                    Thread.sleep(50);
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc != null) mc.submit(() -> step(mc)).join();
+                }
+            } catch (InterruptedException ignored) {
+            }
+        }, "FreshCIT bench");
+        timer.setDaemon(true);
+        timer.start();
     }
 
     private interface Op {
@@ -80,15 +80,11 @@ public final class Bench {
         OUT.put(name + ".bytes", String.format("%.1f", bytes[reps / 2]));
     }
 
-    private static ItemStack named(ItemStack s, String name) {
-        s.getOrCreateTagElement("display").put("Name", StringTag.valueOf(Component.Serializer.toJson(Component.literal(name))));
-        return s;
-    }
-
     private static void step(Minecraft mc) {
         if (!(mc.screen instanceof TitleScreen) || mc.getOverlay() != null) return;
         tick++;
         if (tick == 60) runCpu(mc);
+        if (QUICK && tick == 70) reloads = 3;
         if (tick >= 70 && reloads < 3) {
             if (reload == null) {
                 reloadStart = System.nanoTime();
@@ -111,16 +107,11 @@ public final class Bench {
     }
 
     private static ItemStack[] testGrid() {
-        ItemStack excalibur = named(new ItemStack(Items.DIAMOND_SWORD), "The Excalibur");
-        excalibur.enchant(Enchantments.SHARPNESS, 5);
-        ItemStack ruby = new ItemStack(Items.IRON_PICKAXE);
-        ruby.enchant(Enchantments.BLOCK_EFFICIENCY, 2);
-        ItemStack healing = new ItemStack(Items.POTION);
-        healing.getOrCreateTag().putString("Potion", "minecraft:healing");
-        ItemStack book = EnchantedBookItem.createForEnchantment(new EnchantmentInstance(Enchantments.SHARPNESS, 3));
-        ItemStack both = new ItemStack(Items.GOLDEN_SWORD);
-        both.enchant(Enchantments.SHARPNESS, 1);
-        both.enchant(Enchantments.UNBREAKING, 3);
+        ItemStack excalibur = Dev.stack("diamond_sword", "{display:{Name:'{\"text\":\"The Excalibur\"}'},Enchantments:[{id:\"minecraft:sharpness\",lvl:5s}]}");
+        ItemStack ruby = Dev.stack("iron_pickaxe", "{Enchantments:[{id:\"minecraft:efficiency\",lvl:2s}]}");
+        ItemStack healing = Dev.stack("potion", "{Potion:\"minecraft:healing\"}");
+        ItemStack book = Dev.stack("enchanted_book", "{StoredEnchantments:[{id:\"minecraft:sharpness\",lvl:3s}]}");
+        ItemStack both = glintSword(1);
         ItemStack[] base = {excalibur, new ItemStack(Items.DIAMOND_SWORD), ruby, new ItemStack(Items.IRON_PICKAXE), new ItemStack(Items.DIAMOND, 64),
                 new ItemStack(Items.DIAMOND, 63), healing, new ItemStack(Items.PIG_SPAWN_EGG), new ItemStack(Items.TRIDENT),
                 new ItemStack(Items.BOW), book, both};
@@ -140,12 +131,12 @@ public final class Bench {
 
     private static ItemStack[] glintGrid() {
         ItemStack[] grid = new ItemStack[36];
-        for (int i = 0; i < 36; i++) {
-            grid[i] = new ItemStack(Items.GOLDEN_SWORD);
-            grid[i].enchant(Enchantments.SHARPNESS, 1 + i % 5);
-            grid[i].enchant(Enchantments.UNBREAKING, 3);
-        }
+        for (int i = 0; i < 36; i++) grid[i] = glintSword(1 + i % 5);
         return grid;
+    }
+
+    private static ItemStack glintSword(int level) {
+        return Dev.stack("golden_sword", "{Enchantments:[{id:\"minecraft:sharpness\",lvl:" + level + "s},{id:\"minecraft:unbreaking\",lvl:3s}]}");
     }
 
     private static long renderGrid(Minecraft mc, ItemStack[] grid) {
@@ -162,6 +153,11 @@ public final class Bench {
         ItemStack stick = new ItemStack(Items.STICK);
         ItemStack[] keep = new ItemStack[4096];
 
+        if (!QUICK) runCalls(ir, excalibur, plainSword, stick, keep);
+        runGrids(mc, ir);
+    }
+
+    private static void runCalls(ItemRenderer ir, ItemStack excalibur, ItemStack plainSword, ItemStack stick, ItemStack[] keep) {
         measure("itemstack_new", 1_000_000, 5, n -> {
             for (int i = 0; i < n; i++) keep[i & 4095] = new ItemStack(Items.DIAMOND_SWORD);
             return keep[0].getCount();
@@ -208,7 +204,9 @@ public final class Bench {
             for (int i = 0; i < n; i++) keep[i & 4095] = plainSword.copy();
             return keep[0].getCount();
         });
+    }
 
+    private static void runGrids(Minecraft mc, ItemRenderer ir) {
         ItemStack[] cit = testGrid(), plain = plainGrid(), glint = glintGrid();
         measure("render_grid36_cit_mix", 2000, 5, n -> {
             long c = 0;
@@ -234,7 +232,7 @@ public final class Bench {
                 case 1 -> String.format("Blade %03d", 99 - i);
                 default -> "Plain Sword " + i;
             };
-            swords[i] = named(new ItemStack(Items.IRON_SWORD), name);
+            swords[i] = Dev.stack("iron_sword", Dev.nameTag(name));
         }
         measure("render_grid36_named_swords_ticking", 2000, 5, n -> {
             long c = 0;
@@ -249,8 +247,9 @@ public final class Bench {
         // Correctness: CIT models that actually changed the item, and how many of those show the missing texture.
         int applied = 0, missing = 0, books = 0;
         BakedModel vanillaBook = ir.getItemModelShaper().getItemModel(Items.ENCHANTED_BOOK);
-        for (Enchantment e : BuiltInRegistries.ENCHANTMENT) {
-            BakedModel m = ir.getModel(EnchantedBookItem.createForEnchantment(new EnchantmentInstance(e, 1)), null, null, 0);
+        List<String> enchantments = Dev.enchantmentIds();
+        for (String e : enchantments) {
+            BakedModel m = ir.getModel(Dev.stack("enchanted_book", "{StoredEnchantments:[{id:\"" + e + "\",lvl:1s}]}"), null, null, 0);
             if (m != vanillaBook) books++;
             if (m != vanillaBook && isMissing(m)) missing++;
         }
@@ -261,7 +260,7 @@ public final class Bench {
                 if (isMissing(m)) missing++;
             }
         }
-        OUT.put("cit_books_applied", books + "/" + BuiltInRegistries.ENCHANTMENT.size());
+        OUT.put("cit_books_applied", books + "/" + enchantments.size());
         OUT.put("cit_testpack_items_applied", applied + "/6");
         OUT.put("cit_models_with_missing_texture", String.valueOf(missing));
         OUT.put("sink", String.valueOf(sink & 1));
@@ -272,23 +271,21 @@ public final class Bench {
         return !quads.isEmpty() && quads.get(0).getSprite().contents().name().getPath().equals("missingno");
     }
 
-    /** Native vertex buffers: every BufferBuilder ever registered as fixed, and those dropped (1.20.1 never frees them). */
+    /** Native vertex buffers: every one ever registered as fixed, and those dropped (never freed). */
     private static void trackBuffers(Minecraft mc, String when) {
         try {
-            Field f = RenderBuffers.class.getDeclaredField("fixedBuffers");
+            Field f = MultiBufferSource.BufferSource.class.getDeclaredField("fixedBuffers");
             f.setAccessible(true);
-            @SuppressWarnings("unchecked") Map<RenderType, BufferBuilder> fixed = (Map<RenderType, BufferBuilder>) f.get(mc.renderBuffers());
-            Field buf = BufferBuilder.class.getDeclaredField("buffer");
-            buf.setAccessible(true);
-            Set<BufferBuilder> live = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            Map<?, ?> fixed = (Map<?, ?>) f.get(mc.renderBuffers().bufferSource());
+            Set<Object> live = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             live.addAll(fixed.values());
             SEEN.addAll(live);
             long leaked = 0;
             int leakedCount = 0;
-            for (BufferBuilder b : SEEN)
+            for (Object b : SEEN)
                 if (!live.contains(b)) {
                     leakedCount++;
-                    leaked += ((ByteBuffer) buf.get(b)).capacity();
+                    leaked += Dev.capacity(b);
                 }
             OUT.put("fixed_buffers." + when, fixed.size() + " live, " + leakedCount + " orphaned, " + leaked + " bytes orphaned native");
         } catch (ReflectiveOperationException e) {
@@ -299,10 +296,11 @@ public final class Bench {
     private static void atlas(Minecraft mc) {
         TextureAtlas a = mc.getModelManager().getAtlas(TextureAtlas.LOCATION_BLOCKS);
         try {
-            Field w = TextureAtlas.class.getDeclaredField("width"), h = TextureAtlas.class.getDeclaredField("height");
+            Field w = TextureAtlas.class.getDeclaredField("width"), h = TextureAtlas.class.getDeclaredField("height"), names = TextureAtlas.class.getDeclaredField("texturesByName");
             w.setAccessible(true);
             h.setAccessible(true);
-            OUT.put("block_atlas", w.getInt(a) + "x" + h.getInt(a) + ", " + a.getTextureLocations().size() + " sprites");
+            names.setAccessible(true);
+            OUT.put("block_atlas", w.getInt(a) + "x" + h.getInt(a) + ", " + ((Map<?, ?>) names.get(a)).size() + " sprites");
         } catch (ReflectiveOperationException e) {
             OUT.put("block_atlas", "n/a");
         }

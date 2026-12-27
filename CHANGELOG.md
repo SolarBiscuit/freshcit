@@ -1,5 +1,37 @@
 # FreshCIT changelog
 
+## 1.1.1
+- For automated tests on Forge: with RatTest Driver installed, the loaded CITs, skipped files and models with missing textures
+  can be asked for as data (`freshcit:state`). Nothing changes without it, or in what is shown.
+
+## 1.1.0
+FreshCIT now also runs on Fabric 1.20.1, Fabric 1.21/1.21.1 and NeoForge 1.21.1, with the same features as on Forge
+1.20.1. There is one jar per loader and Minecraft version; the Fabric ones need Fabric API.
+- Minecraft 1.21: `components.` rules work, as OptiFine documents them. Packs written for 1.20 keep working, because
+  `nbt.` rules see the old item NBT rebuilt from the components; the README lists what maps to what. The old names `sweeping`, `scute` and `grass` are understood as well.
+- On 1.20.1 a CIT with `components.` rules never applies, and the log says why.
+- The config file `config/freshcit-client.toml` is the same and existing files keep working. It is now read directly
+  instead of through Forge, so the options no longer appear in Forge config-screen mods.
+
+## 1.0.7
+Fixes from a full code review. The extended in-game self-test fails 16 checks on 1.0.6 and none on this version.
+Glints:
+- Custom enchantment glints now show on worn armor. They never did: Forge draws armor glint through its own method,
+  and FreshCIT was changing the vanilla one that is no longer called.
+- Custom glints on items, armor and elytra no longer vanish behind water, ice and stained glass.
+- Two stacks with the same glint but different enchantment levels each keep their own strength in the world. Before,
+  the last one drawn set it for all.
+- A plain item drawn inside an enchanted item's render (item-in-item mods) no longer gets the outer item's glint.
+Resource packs:
+- `root_fallback` in `cit.properties` now works. It was read under the wrong name and did nothing.
+- `model.<name>` and `texture.<name>` CITs that list several items (potion, splash and lingering in one file) give
+  each item its own model instead of the first item's, and follow the order of the item's own model overrides.
+- `texture.bow_standby`, the name OptiFine documents, is accepted for textures.
+- NBT rules accept `!`, `exists:`, `range:` and `raw:` as OptiFine documents them. Before, they never matched.
+- `.properties` files saved with a byte order mark (Windows Notepad) load.
+- Name patterns with many `*` no longer freeze the game on long text: a test pattern went from 15.8 s to under 1 ms.
+- `logWarnings=false` is respected during the first load in packs that load resources early.
+
 ## 1.0.6
 Fixes and speed-ups from triaging an external (AI-written) audit; see `docs/FreshCIT Mod Bug Analysis.md` for what
 was and wasn't accurate.

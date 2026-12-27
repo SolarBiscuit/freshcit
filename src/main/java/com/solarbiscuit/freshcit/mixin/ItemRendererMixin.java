@@ -23,7 +23,8 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-@Mixin(ItemRenderer.class)
+/** Priority: applied after other mods' mixins, so the end hook also covers returns they add and every start gets its end. */
+@Mixin(value = ItemRenderer.class, priority = 1500)
 public abstract class ItemRendererMixin {
     @Unique
     private ItemStack freshcit$stack;
@@ -67,21 +68,29 @@ public abstract class ItemRendererMixin {
         return cit != null ? cit : model;
     }
 
+    //? if >=1.21 {
+    /*@Inject(method = "getArmorFoilBuffer", at = @At("RETURN"), cancellable = true)
+    private static void freshcit$armorFoil(MultiBufferSource src, RenderType type, boolean glint, CallbackInfoReturnable<VertexConsumer> cir) {
+        VertexConsumer vc = Glint.foilBuffer(src, type, Glint.ARMOR_ENTITY, cir.getReturnValue(), null);
+        if (vc != null) cir.setReturnValue(vc);
+    }
+    *///?} else {
     @Inject(method = "getArmorFoilBuffer", at = @At("RETURN"), cancellable = true)
     private static void freshcit$armorFoil(MultiBufferSource src, RenderType type, boolean solid, boolean glint, CallbackInfoReturnable<VertexConsumer> cir) {
         VertexConsumer vc = Glint.foilBuffer(src, type, solid ? Glint.ARMOR : Glint.ARMOR_ENTITY, cir.getReturnValue(), null);
         if (vc != null) cir.setReturnValue(vc);
     }
 
-    @Inject(method = "getCompassFoilBuffer", at = @At("RETURN"), cancellable = true)
-    private static void freshcit$compassFoil(MultiBufferSource src, RenderType type, PoseStack.Pose pose, CallbackInfoReturnable<VertexConsumer> cir) {
-        VertexConsumer vc = Glint.foilBuffer(src, type, Glint.ITEM, cir.getReturnValue(), pose);
-        if (vc != null) cir.setReturnValue(vc);
-    }
-
     @Inject(method = "getCompassFoilBufferDirect", at = @At("RETURN"), cancellable = true)
     private static void freshcit$compassFoilDirect(MultiBufferSource src, RenderType type, PoseStack.Pose pose, CallbackInfoReturnable<VertexConsumer> cir) {
         VertexConsumer vc = Glint.foilBuffer(src, type, Glint.ITEM_DIRECT, cir.getReturnValue(), pose);
+        if (vc != null) cir.setReturnValue(vc);
+    }
+    //?}
+
+    @Inject(method = "getCompassFoilBuffer", at = @At("RETURN"), cancellable = true)
+    private static void freshcit$compassFoil(MultiBufferSource src, RenderType type, PoseStack.Pose pose, CallbackInfoReturnable<VertexConsumer> cir) {
+        VertexConsumer vc = Glint.foilBuffer(src, type, Glint.ITEM, cir.getReturnValue(), pose);
         if (vc != null) cir.setReturnValue(vc);
     }
 
@@ -94,7 +103,7 @@ public abstract class ItemRendererMixin {
 
     @Inject(method = "getFoilBufferDirect", at = @At("RETURN"), cancellable = true)
     private static void freshcit$foilDirect(MultiBufferSource src, RenderType type, boolean solid, boolean glint, CallbackInfoReturnable<VertexConsumer> cir) {
-        VertexConsumer vc = Glint.foilBuffer(src, type, solid ? Glint.ITEM_DIRECT : Glint.ENTITY_DIRECT, cir.getReturnValue(), null);
+        VertexConsumer vc = Glint.foilBuffer(src, type, solid ? /*? if >=1.21 {*//*Glint.ITEM*//*?} else {*/Glint.ITEM_DIRECT/*?}*/ : Glint.ENTITY_DIRECT, cir.getReturnValue(), null);
         if (vc != null) cir.setReturnValue(vc);
     }
 }

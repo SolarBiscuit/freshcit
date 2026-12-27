@@ -2,20 +2,20 @@
   "required": true,
   "minVersion": "0.8.5",
   "package": "com.solarbiscuit.freshcit.mixin",
-  "compatibilityLevel": "JAVA_17",
-  "refmap": "freshcit.refmap.json",
-  "client": [
+  "compatibilityLevel": "JAVA_${java_version}",${mixin_refmap}
+  "client": [${mixins_for_version}
     "BlockModelAccessor",
+    "BufferSourceAccessor",
     "ElytraLayerMixin",
-    "ElytraSlotCompatMixin",
-    "HumanoidArmorLayerMixin",
+    "GameRendererMixin",
     "ItemMixin",
     "ItemRendererMixin",
     "ItemStackMixin",
+    "LevelRendererMixin",
+    "MinecraftMixin",
     "ModelBakeryMixin",
     "ModelManagerMixin",
-    "RenderBuffersAccessor",
-    "SpriteResourceLoaderMixin"
+    "SpriteSourcesMixin"
   ],
   "injectors": {
     "defaultRequire": 1

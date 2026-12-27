@@ -3,7 +3,11 @@ package com.solarbiscuit.freshcit.mixin;
 import com.solarbiscuit.freshcit.CitSprites;
 import com.solarbiscuit.freshcit.Ext;
 import com.solarbiscuit.freshcit.FreshCIT;
+//? if >=1.21 {
+/*import net.minecraft.client.renderer.texture.atlas.SpriteSourceList;
+*///?} else {
 import net.minecraft.client.renderer.texture.atlas.SpriteResourceLoader;
+//?}
 import net.minecraft.client.renderer.texture.atlas.SpriteSource;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
@@ -16,8 +20,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 
+/** The class that lists an atlas's texture sources; 1.21 renamed it. */
+//? if >=1.21 {
+/*@Mixin(SpriteSourceList.class)
+*///?} else {
 @Mixin(SpriteResourceLoader.class)
-public abstract class SpriteResourceLoaderMixin implements Ext.Sources {
+//?}
+public abstract class SpriteSourcesMixin implements Ext.Sources {
     @Shadow
     @Final
     private List<SpriteSource> sources;
@@ -29,7 +38,8 @@ public abstract class SpriteResourceLoaderMixin implements Ext.Sources {
 
     /** Adds the CIT texture source to the block atlas, the atlas item models draw from. */
     @Inject(method = "load", at = @At("RETURN"))
-    private static void freshcit$addCitSource(ResourceManager rm, ResourceLocation atlas, CallbackInfoReturnable<SpriteResourceLoader> cir) {
+    private static void freshcit$addCitSource(ResourceManager rm, ResourceLocation atlas,
+            CallbackInfoReturnable</*? if >=1.21 {*//*SpriteSourceList*//*?} else {*/SpriteResourceLoader/*?}*/> cir) {
         if (!"blocks".equals(atlas.getPath()) || !"minecraft".equals(atlas.getNamespace())) return;
         try {
             ((Ext.Sources) cir.getReturnValue()).freshcit$sources().add(new CitSprites());

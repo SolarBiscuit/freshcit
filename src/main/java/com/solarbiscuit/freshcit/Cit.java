@@ -42,6 +42,15 @@ public final class Cit {
         this.conds = conds;
     }
 
+    /** The same CIT for a part of its items. */
+    Cit withItems(Item[] items) {
+        Cit c = new Cit(type, id, pack, weight, items, conds);
+        c.fallback = fallback;
+        c.needsEnchant = needsEnchant;
+        c.contextual = contextual;
+        return c;
+    }
+
     boolean test(Ctx c) {
         if (items != null) {
             Item item = c.stack.getItem();

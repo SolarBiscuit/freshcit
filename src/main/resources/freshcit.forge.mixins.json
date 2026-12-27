@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.solarbiscuit.freshcit.mixin.forge",
+  "compatibilityLevel": "JAVA_${java_version}",${mixin_refmap}
+  "client": [
+    "HumanoidArmorLayerMixin",
+    "ElytraSlotCompatMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

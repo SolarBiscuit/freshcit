@@ -1,0 +1,34 @@
+modLoader = "javafml"
+loaderVersion = "${loader_version_range}"
+license = "${mod_license}"
+
+[[mods]]
+modId = "${mod_id}"
+version = "${mod_version}"
+displayName = "${mod_name}"
+authors = "${mod_authors}"
+logoFile = "logo.png"
+# Pixel art: scale the logo with nearest-neighbour, not blurred.
+logoBlur = false
+credits = "CIT format and behaviour follow MCPatcher/OptiFine; parts adapted from CIT Resewn (SHsuperCM) and CIT Reforged (tomwmth), both MIT."
+description = '''${mod_description}'''
+
+[[mixins]]
+config = "freshcit.mixins.json"
+
+[[mixins]]
+config = "freshcit.neoforge.mixins.json"
+
+[[dependencies.${mod_id}]]
+modId = "neoforge"
+type = "required"
+versionRange = "${neoforge_version_range}"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.${mod_id}]]
+modId = "minecraft"
+type = "required"
+versionRange = "${minecraft_version_range}"
+ordering = "NONE"
+side = "CLIENT"

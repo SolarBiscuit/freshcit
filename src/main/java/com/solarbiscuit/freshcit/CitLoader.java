@@ -7,6 +7,8 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.mojang.datafixers.util.Either;
+import com.solarbiscuit.freshcit.compat.ItemData;
+import com.solarbiscuit.freshcit.compat.Mc;
 import com.solarbiscuit.freshcit.mixin.BlockModelAccessor;
 import net.minecraft.client.renderer.block.model.BlockModel;
 import net.minecraft.client.renderer.block.model.ItemOverride;
@@ -64,6 +66,7 @@ final class CitLoader {
         final boolean useGlint;
         final int cap, method;
         final float fade;
+        int skipped; // properties files with a mistake that kept them from loading
 
         Result(ResourceManager rm, List<Cit> cits, Map<ResourceLocation, BlockModel> models, Set<ResourceLocation> roots,
                Map<ResourceLocation, Resource> sprites, Map<String, String> global) {
@@ -93,7 +96,7 @@ final class CitLoader {
         }
     }
 
-    private static final ResourceLocation NONE = new ResourceLocation(MARKER_NS, "none");
+    private static final ResourceLocation NONE = Mc.id(MARKER_NS, "none");
 
     private final ResourceManager rm;
     private final Map<ResourceLocation, ResourceLocation> found = new HashMap<>(); // requested file -> file present, or NONE
@@ -113,12 +116,12 @@ final class CitLoader {
 
     private CitLoader(ResourceManager rm, boolean[] switches) {
         this.rm = rm;
-        this.typeOn = new boolean[]{switches[1], switches[2], switches[3], switches[4]};
+        this.typeOn = new boolean[]{switches[Config.ITEMS], switches[Config.ARMOR], switches[Config.ELYTRA], switches[Config.ENCHANTMENTS]};
     }
 
     static Result load(ResourceManager rm) {
         boolean[] switches = FreshCIT.switches();
-        if (!switches[0]) return Result.empty(rm);
+        if (!switches[Config.ENABLED]) return Result.empty(rm);
         long start = System.nanoTime();
         try {
             return new CitLoader(rm, switches).run(start);
@@ -133,6 +136,7 @@ final class CitLoader {
         List<Cit> cits = new ArrayList<>();
         Set<String> packs = new HashSet<>();
         int failed = 0;
+        int[] files = new int[4]; // per type, for the log
         for (String root : ROOTS) {
             for (Map.Entry<ResourceLocation, Resource> e : rm.listResources(root + "/cit", id -> id.getPath().endsWith(".properties")).entrySet()) {
                 ResourceLocation id = e.getKey();
@@ -141,10 +145,11 @@ final class CitLoader {
                 String pack = e.getValue().sourcePackId();
                 currentPack = pack;
                 try (InputStream in = e.getValue().open()) {
-                    Cit cit = parseCit(Props.read(id, pack, in));
-                    if (cit != null) {
-                        cits.add(cit);
+                    List<Cit> parsed = parseCit(Props.read(id, pack, in));
+                    if (!parsed.isEmpty()) {
+                        cits.addAll(parsed);
                         packs.add(pack);
+                        files[parsed.get(0).type]++;
                     }
                 } catch (IOException | RuntimeException ex) {
                     failed++;
@@ -155,14 +160,14 @@ final class CitLoader {
         currentPack = null;
         logUnknown(unknownItems, "items");
         logUnknown(unknownEnchantments, "enchantments");
-        applyFallbacks(cits, "true".equalsIgnoreCase(global.getOrDefault("root_fallback", "false").trim()));
+        applyFallbacks(cits, "true".equalsIgnoreCase(global.getOrDefault("rootfallback", "false").trim()));
         cits.sort(Comparator.comparingInt((Cit c) -> -c.weight).thenComparing(c -> c.id.toString() + c.pack));
-        int[] counts = new int[4];
-        for (Cit c : cits) counts[c.type]++;
         FreshCIT.LOG.info("Loaded {} item, {} armor, {} elytra and {} enchantment CITs from {} pack(s) in {} ms{}",
-                counts[0], counts[1], counts[2], counts[3], packs.size(), (System.nanoTime() - start) / 1_000_000,
+                files[0], files[1], files[2], files[3], packs.size(), (System.nanoTime() - start) / 1_000_000,
                 failed > 0 ? " (" + failed + " skipped, see warnings)" : "");
-        return new Result(rm, cits, models, roots, sprites, global);
+        Result result = new Result(rm, cits, models, roots, sprites, global);
+        result.skipped = failed;
+        return result;
     }
 
     // ------------------------------------------------------------------------------------------------ properties
@@ -182,7 +187,10 @@ final class CitLoader {
             Props p = new Props(id, pack);
             BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
             String line;
+            boolean first = true;
             while ((line = r.readLine()) != null) {
+                if (first && line.startsWith("\uFEFF")) line = line.substring(1); // byte order mark, from Windows editors
+                first = false;
                 line = line.stripLeading();
                 if (line.isEmpty() || line.charAt(0) == '#' || line.charAt(0) == '!') continue;
                 while (endsWithContinuation(line)) {
@@ -310,8 +318,8 @@ final class CitLoader {
             else if (rootFallback && c.id.getPath().startsWith("citresewn/")) {
                 String sub = c.id.getPath().substring("citresewn/".length());
                 Set<ResourceLocation> s = remove.computeIfAbsent(c.pack, k -> new HashSet<>());
-                s.add(new ResourceLocation(c.id.getNamespace(), "optifine/" + sub));
-                s.add(new ResourceLocation(c.id.getNamespace(), "mcpatcher/" + sub));
+                s.add(Mc.id(c.id.getNamespace(), "optifine/" + sub));
+                s.add(Mc.id(c.id.getNamespace(), "mcpatcher/" + sub));
             }
         }
         if (!remove.isEmpty()) cits.removeIf(c -> remove.getOrDefault(c.pack, Set.of()).contains(c.id));
@@ -322,7 +330,8 @@ final class CitLoader {
     private static final Set<String> TYPE_KEYS = Set.of("type", "items", "matchitems", "texture", "tile", "model", "weight", "citweight",
             "citfallback", "damagemask", "layer", "speed", "rotation", "duration", "r", "g", "b", "a", "useglint", "blur", "blend");
 
-    private Cit parseCit(Props p) {
+    /** The file's CIT; several with the same conditions when its items need different models; none when its type is switched off. */
+    private List<Cit> parseCit(Props p) {
         String typeName = p.last("type");
         int type = typeName == null ? Cit.ITEM : switch (strip(typeName)) {
             case "item" -> Cit.ITEM;
@@ -331,7 +340,7 @@ final class CitLoader {
             case "enchantment" -> Cit.ENCHANTMENT;
             default -> throw new IllegalArgumentException("unknown type " + typeName);
         };
-        if (!typeOn[type]) return null;
+        if (!typeOn[type]) return List.of();
 
         Item[] items = parseItems(p, type);
         String weight = p.last("weight", "citweight");
@@ -344,7 +353,7 @@ final class CitLoader {
             List<String> ids = new ArrayList<>();
             for (String s : Cond.split(e[1])) {
                 String id = Cond.enchantmentId(s);
-                if (!BuiltInRegistries.ENCHANTMENT.containsKey(new ResourceLocation(id))) unknown(unknownEnchantments, p, id);
+                if (!Mc.knownEnchantment(id)) unknown(unknownEnchantments, p, id);
                 ids.add(id);
             }
             String[] arr = ids.toArray(String[]::new);
@@ -355,6 +364,9 @@ final class CitLoader {
         String maskValue = p.last("damagemask");
         if (maskValue != null) mask = Integer.parseInt(maskValue.trim());
         boolean needsEnchant = enchIds != null;
+        // A file can have both kinds of item data rules, for old and new Minecraft versions; only one kind counts.
+        boolean components = p.map.containsKey("components"), skipNbt = components && ItemData.COMPONENTS && p.map.containsKey("nbt");
+        if (skipNbt) FreshCIT.warn("{} from {}: has components. and nbt. rules, only the components. ones are used", p.id, p.pack);
         for (Map.Entry<String, List<String[]>> entry : p.map.entrySet()) {
             String key = entry.getKey();
             if (TYPE_KEYS.contains(key) || key.equals("enchantments") || key.equals("enchantmentids")) continue;
@@ -367,7 +379,16 @@ final class CitLoader {
                         needsEnchant = true;
                     }
                     case "hand" -> conds.add(Cond.hand(e[1]));
-                    case "nbt" -> conds.add(Cond.nbt(e[0], e[1]));
+                    case "nbt" -> {
+                        if (!skipNbt) conds.add(Cond.nbt(e[0], e[1]));
+                    }
+                    case "components" -> {
+                        if (ItemData.COMPONENTS) conds.add(Cond.component(e[0], e[1]));
+                        else if (!p.map.containsKey("nbt")) {
+                            FreshCIT.warn("{} from {}: components. rules need Minecraft 1.20.5 or newer, this CIT will never apply", p.id, p.pack);
+                            conds.add(Cond.FALSE);
+                        }
+                    }
                     default -> {
                         // Like CIT Resewn: a condition we cannot evaluate must never match, rather than match everything.
                         FreshCIT.warn("{} from {}: unknown key {}, this CIT will never apply", p.id, p.pack, key);
@@ -383,8 +404,14 @@ final class CitLoader {
         cit.contextual = p.map.containsKey("hand");
         switch (type) {
             case Cit.ITEM -> {
-                cit.modelId = buildItemModel(p, items);
-                roots.add(cit.modelId);
+                List<Cit> out = new ArrayList<>();
+                buildItemModels(p, items).forEach((marker, group) -> {
+                    Cit c = cit.withItems(group.toArray(Item[]::new));
+                    c.modelId = marker;
+                    roots.add(marker);
+                    out.add(c);
+                });
+                return out;
             }
             case Cit.ARMOR -> {
                 Map<String, ResourceLocation> tex = new HashMap<>();
@@ -410,7 +437,7 @@ final class CitLoader {
                         enchIds);
             }
         }
-        return cit;
+        return List.of(cit);
     }
 
     private static String strip(String s) {
@@ -467,7 +494,7 @@ final class CitLoader {
         for (String[] e : p.all("items", "matchitems")) {
             for (String s : Cond.split(e[1])) {
                 given = true;
-                ResourceLocation id = ResourceLocation.tryParse(s);
+                ResourceLocation id = Mc.packId(s);
                 if (id == null || !BuiltInRegistries.ITEM.containsKey(id)) {
                     unknown(unknownItems, p, s);
                     continue;
@@ -478,7 +505,7 @@ final class CitLoader {
         if (!given) {
             if (type == Cit.ELYTRA || type == Cit.ENCHANTMENT) return null;
             // No items key: the file name names the item (diamond_sword.properties).
-            ResourceLocation id = ResourceLocation.tryParse(p.fileName());
+            ResourceLocation id = Mc.packId(p.fileName());
             if (id != null && BuiltInRegistries.ITEM.containsKey(id)) items.add(BuiltInRegistries.ITEM.get(id));
         }
         if (type == Cit.ARMOR) items.removeIf(i -> !(i instanceof ArmorItem));
@@ -494,7 +521,7 @@ final class CitLoader {
     }
 
     /**
-     * The file actually present for {@code id}: itself, or its lowercase form. Resource paths must be lowercase in 1.20.1,
+     * The file actually present for {@code id}: itself, or its lowercase form. Resource paths must be lowercase,
      * but some packs reference {@code item/Aress} for {@code aress.png}, or keep CITs in folders like {@code cit/Aress/}.
      * A capitalised path is never handed to the resource manager, because folder and vanilla packs log an ERROR for each
      * such lookup; it is only looked up in the zip of the CIT being loaded, where the file must then be.
@@ -635,7 +662,7 @@ final class CitLoader {
     private ResourceLocation sprite(ResourceLocation png) {
         String p = png.getPath();
         p = p.substring(p.startsWith("textures/") ? 9 : 0, p.length() - 4).toLowerCase(Locale.ROOT);
-        ResourceLocation id = new ResourceLocation(png.getNamespace(), p);
+        ResourceLocation id = Mc.id(png.getNamespace(), p);
         Resource res = resources.get(png);
         if (res != null) sprites.putIfAbsent(id, res);
         return id;
@@ -647,14 +674,23 @@ final class CitLoader {
 
     // ------------------------------------------------------------------------------------------------ item models
 
+    private static Map<String, Either<Material, String>> textures(BlockModel m) {
+        return ((BlockModelAccessor) m).freshcit$textures();
+    }
+
+    private static ResourceLocation parent(BlockModel m) {
+        return ((BlockModelAccessor) m).freshcit$parent();
+    }
+
     private ResourceLocation newMarker(BlockModel m) {
-        ResourceLocation id = new ResourceLocation(MARKER_NS, "cit/" + (markers++));
+        ResourceLocation id = Mc.id(MARKER_NS, "cit/" + (markers++));
         m.name = id.toString();
         models.put(id, m);
         return id;
     }
 
-    private ResourceLocation buildItemModel(Props p, Item[] items) {
+    /** Prepares the CIT's models: marker id -> the items it is for. Items whose own models only differ in replaced textures share one. */
+    private Map<ResourceLocation, List<Item>> buildItemModels(Props p, Item[] items) {
         Map<String, ResourceLocation> named = new HashMap<>();
         boolean anyTexture = false;
         for (String[] e : p.all("texture", "tile")) {
@@ -677,30 +713,101 @@ final class CitLoader {
         if (modelFile == null && defTex == null && named.isEmpty() && subModels.isEmpty())
             throw new IllegalArgumentException("no model or texture found");
 
-        if (modelFile != null) {
-            boolean modify = defTex != null || !named.isEmpty() || !subModels.isEmpty();
-            ResourceLocation marker = loadCitModel(modelFile, !modify);
-            if (marker == null) throw new IllegalArgumentException("cannot load model " + modelFile);
-            if (modify) {
-                BlockModel m = models.get(marker);
-                if (defTex != null || !named.isEmpty()) {
-                    boolean changed = false;
-                    for (Map.Entry<String, Either<Material, String>> e : m.textureMap.entrySet()) {
-                        if (e.getValue().left().isEmpty()) continue;
-                        ResourceLocation rep = pick(e.getValue().left().get().texture(), named, defTex);
-                        if (rep != null) {
-                            e.setValue(material(rep));
-                            changed = true;
-                        }
-                    }
-                    if (!changed && m.textureMap.isEmpty() && defTex != null) m.textureMap.put("layer0", material(defTex));
+        Map<Object, ResourceLocation> byShape = new HashMap<>();
+        Map<ResourceLocation, List<Item>> out = new LinkedHashMap<>();
+        RuntimeException failure = null;
+        for (Item item : items) {
+            Object shape = items.length == 1 ? null : shape(item, modelFile, defTex, named, subModels);
+            ResourceLocation marker = byShape.get(shape);
+            if (marker == null) {
+                try {
+                    marker = modelFile != null ? buildModelCit(modelFile, item, defTex, named, subModels) : buildTextureModel(item, defTex, named, subModels);
+                } catch (IllegalArgumentException e) {
+                    if (failure == null) failure = e;
+                    continue;
                 }
-                addSubModels(m, items, subModels);
+                byShape.put(shape, marker);
             }
-            return marker;
+            out.computeIfAbsent(marker, k -> new ArrayList<>()).add(item);
         }
-        return buildTextureModel(items, defTex, named, subModels);
+        if (out.isEmpty()) throw failure;
+        if (failure != null) FreshCIT.warn("{} from {}: skipped some of its items: {}", p.id, p.pack, failure.getMessage());
+        return out;
     }
+
+    /** Items with an equal shape get the same CIT model: only what the CIT keeps of the item's own model counts. */
+    private Object shape(Item item, ResourceLocation modelFile, ResourceLocation defTex, Map<String, ResourceLocation> named, Map<String, ResourceLocation> subs) {
+        ResourceLocation file = itemModelFile(item);
+        boolean ownSubs = !subs.isEmpty() && !subModels(item, subs).isEmpty();
+        if (ownSubs) return file;
+        if (modelFile != null) return "model";
+        JsonObject json = itemJson(file);
+        if (json == null) return "no model";
+        // Textures are compared as the CIT leaves them: iron_sword and gold_sword are alike once layer0 is replaced.
+        JsonObject shape = new JsonObject();
+        json.entrySet().forEach(e -> {
+            if (!e.getKey().equals("textures")) shape.add(e.getKey(), e.getValue());
+        });
+        Map<String, String> textures = new HashMap<>();
+        if (json.get("textures") instanceof JsonObject t) {
+            for (Map.Entry<String, JsonElement> e : t.entrySet()) {
+                String v = e.getValue().isJsonPrimitive() ? e.getValue().getAsString() : "";
+                ResourceLocation id = v.startsWith("#") ? null : ResourceLocation.tryParse(v);
+                ResourceLocation rep = id == null ? null : pick(id, named, defTex);
+                textures.put(e.getKey(), rep != null ? ">" + rep : v);
+            }
+        }
+        return List.of(shape, textures);
+    }
+
+    private final Map<ResourceLocation, JsonObject> itemJson = new HashMap<>();
+
+    private JsonObject itemJson(ResourceLocation file) {
+        if (itemJson.containsKey(file)) return itemJson.get(file);
+        JsonObject json = null;
+        ResourceLocation at = find(file);
+        if (at != null) {
+            try (Reader r = resources.get(at).openAsReader()) {
+                if (JsonParser.parseReader(r) instanceof JsonObject o) json = o;
+            } catch (IOException | RuntimeException ignored) {
+                // reported when the model itself is read
+            }
+        }
+        itemJson.put(file, json);
+        return json;
+    }
+
+    /** model= CIT, with its textures and sub-models replaced when the CIT also gives those. */
+    private ResourceLocation buildModelCit(ResourceLocation modelFile, Item item, ResourceLocation defTex, Map<String, ResourceLocation> named, Map<String, ResourceLocation> subs) {
+        boolean modify = defTex != null || !named.isEmpty() || !subs.isEmpty();
+        ResourceLocation marker = loadCitModel(modelFile, !modify);
+        if (marker == null) throw new IllegalArgumentException("cannot load model " + modelFile);
+        if (modify) {
+            BlockModel m = models.get(marker);
+            if (defTex != null || !named.isEmpty()) {
+                boolean changed = false;
+                for (Map.Entry<String, Either<Material, String>> e : textures(m).entrySet()) {
+                    if (e.getValue().left().isEmpty()) continue;
+                    ResourceLocation rep = pick(e.getValue().left().get().texture(), named, defTex);
+                    if (rep != null) {
+                        e.setValue(material(rep));
+                        changed = true;
+                    }
+                }
+                if (!changed && textures(m).isEmpty() && defTex != null) textures(m).put("layer0", material(defTex));
+            }
+            addSubModels(m, item, subs);
+        }
+        return marker;
+    }
+
+    /** Texture names packs use besides the file's own, from OptiFine's documentation and older Minecraft versions. */
+    private static final Map<String, List<String>> TEXTURE_NAMES = Map.of(
+            "bow", List.of("bow_standby"),
+            "crossbow_standby", List.of("crossbow"),
+            "potion", List.of("potion_bottle_drinkable", "potion_bottle"),
+            "splash_potion", List.of("potion_bottle_splash", "potion_bottle"),
+            "lingering_potion", List.of("potion_bottle_lingering", "potion_bottle"));
 
     /** OptiFine texture rule: texture.<name> for a texture called name, else the plain texture=, else no change. */
     private static ResourceLocation pick(ResourceLocation texture, Map<String, ResourceLocation> named, ResourceLocation defTex) {
@@ -708,12 +815,15 @@ final class CitLoader {
         String name = path.substring(path.lastIndexOf('/') + 1);
         if (name.endsWith(".png")) name = name.substring(0, name.length() - 4);
         ResourceLocation r = named.get(name);
+        if (r == null && !named.isEmpty())
+            for (String other : TEXTURE_NAMES.getOrDefault(name, List.of()))
+                if ((r = named.get(other)) != null) break;
         return r != null ? r : defTex;
     }
 
     private static ResourceLocation itemModelFile(Item item) {
         ResourceLocation id = BuiltInRegistries.ITEM.getKey(item);
-        return new ResourceLocation(id.getNamespace(), "models/item/" + id.getPath() + ".json");
+        return Mc.id(id.getNamespace(), "models/item/" + id.getPath() + ".json");
     }
 
     private static ResourceLocation modelFile(ResourceLocation modelId) {
@@ -798,21 +908,21 @@ final class CitLoader {
     }
 
     /** Texture CIT: the item's own model with its textures swapped, including the models its overrides point at (bow pulling etc.). */
-    private ResourceLocation buildTextureModel(Item[] items, ResourceLocation defTex, Map<String, ResourceLocation> named, Map<String, ResourceLocation> subs) {
-        BlockModel base = readModel(itemModelFile(items[0]));
-        if (base != null && new ResourceLocation("item/template_spawn_egg").equals(base.getParentLocation())) {
+    private ResourceLocation buildTextureModel(Item item, ResourceLocation defTex, Map<String, ResourceLocation> named, Map<String, ResourceLocation> subs) {
+        BlockModel base = readModel(itemModelFile(item));
+        if (base != null && Mc.id("item/template_spawn_egg").equals(parent(base))) {
             // Like CIT Resewn: a spawn egg texture CIT is one plain layer, without the egg overlay.
             Map<String, Either<Material, String>> tex = new HashMap<>();
-            tex.put("layer0", Either.left(new Material(TextureAtlas.LOCATION_BLOCKS, new ResourceLocation("item/spawn_egg"))));
-            base = new BlockModel(new ResourceLocation("item/generated"), new ArrayList<>(), tex, null, null, ItemTransforms.NO_TRANSFORMS, new ArrayList<>());
+            tex.put("layer0", Either.left(new Material(TextureAtlas.LOCATION_BLOCKS, Mc.id("item/spawn_egg"))));
+            base = new BlockModel(Mc.id("item/generated"), new ArrayList<>(), tex, null, null, ItemTransforms.NO_TRANSFORMS, new ArrayList<>());
         }
         if (base == null) {
             if (defTex == null) throw new IllegalArgumentException("item has no model to apply texture." + named.keySet() + " to");
             Map<String, Either<Material, String>> tex = new HashMap<>();
             tex.put("layer0", material(defTex));
-            base = new BlockModel(new ResourceLocation("item/generated"), new ArrayList<>(), tex, null, null, ItemTransforms.NO_TRANSFORMS, new ArrayList<>());
+            base = new BlockModel(Mc.id("item/generated"), new ArrayList<>(), tex, null, null, ItemTransforms.NO_TRANSFORMS, new ArrayList<>());
         } else {
-            if (!retexture(base, defTex, named) && defTex != null) base.textureMap.put("layer0", material(defTex));
+            if (!retexture(base, defTex, named) && defTex != null) textures(base).put("layer0", material(defTex));
             base.getOverrides().replaceAll(o -> {
                 BlockModel om = readModel(modelFile(o.getModel()));
                 if (om == null || !retexture(om, defTex, named)) return o;
@@ -820,21 +930,21 @@ final class CitLoader {
                 return new ItemOverride(newMarker(om), o.getPredicates().toList());
             });
         }
-        addSubModels(base, items, subs);
+        addSubModels(base, item, subs);
         return newMarker(base);
     }
 
     /** Applies {@link #pick} to every texture the model (or its parents) defines. Returns false when nothing changed. */
     private boolean retexture(BlockModel m, ResourceLocation defTex, Map<String, ResourceLocation> named) {
-        Map<String, Either<Material, String>> all = new HashMap<>(m.textureMap);
-        ResourceLocation parent = m.getParentLocation();
+        Map<String, Either<Material, String>> all = new HashMap<>(textures(m));
+        ResourceLocation parent = parent(m);
         if (parent != null) chainTextures(parent, 0).forEach(all::putIfAbsent);
         boolean changed = false;
         for (Map.Entry<String, Either<Material, String>> e : all.entrySet()) {
             if (e.getValue().left().isEmpty()) continue;
             ResourceLocation rep = pick(e.getValue().left().get().texture(), named, defTex);
             if (rep != null) {
-                m.textureMap.put(e.getKey(), material(rep));
+                textures(m).put(e.getKey(), material(rep));
                 changed = true;
             }
         }
@@ -848,44 +958,53 @@ final class CitLoader {
         if (depth < 32 && !modelId.getPath().startsWith("builtin/")) {
             BlockModel m = readModel(modelFile(modelId));
             if (m != null) {
-                out.putAll(m.textureMap);
-                if (m.getParentLocation() != null) chainTextures(m.getParentLocation(), depth + 1).forEach(out::putIfAbsent);
+                out.putAll(textures(m));
+                if (parent(m) != null) chainTextures(parent(m), depth + 1).forEach(out::putIfAbsent);
             }
         }
         chainCache.put(modelId, out);
         return out;
     }
 
-    /** model.<name>=: replaces the override model of that name in the targeted items' own models (model.bow_pulling_0 ...). */
-    private void addSubModels(BlockModel m, Item[] items, Map<String, ResourceLocation> subs) {
+    /**
+     * model.<name>=: replaces the override model of that name in the item's own model (model.bow_pulling_0 ...). They are
+     * added in the item model's order, whatever order the file lists them in, because the last override that fits wins.
+     */
+    private void addSubModels(BlockModel m, Item item, Map<String, ResourceLocation> subs) {
         if (subs.isEmpty()) return;
-        Set<String> done = new HashSet<>();
-        for (Map.Entry<String, ResourceLocation> sub : subs.entrySet()) {
-            String name = switch (sub.getKey()) {
-                case "bow_standby" -> "bow";
-                case "crossbow_standby" -> "crossbow";
-                case "potion_bottle_drinkable" -> "potion";
-                case "potion_bottle_splash" -> "splash_potion";
-                case "potion_bottle_lingering" -> "lingering_potion";
-                default -> sub.getKey();
-            };
-            ResourceLocation marker = null;
-            for (Item item : items) {
-                ResourceLocation itemId = BuiltInRegistries.ITEM.getKey(item);
-                if (matchesSub(new ResourceLocation(itemId.getNamespace(), "item/" + itemId.getPath()), name) && done.add("base")) {
-                    if (marker == null) marker = loadCitModel(sub.getValue(), true);
-                    // The item's own model: lowest priority, applies when no other override does.
-                    if (marker != null) m.getOverrides().add(0, new ItemOverride(marker, List.of()));
-                }
-                BlockModel itemModel = readModel(itemModelFile(item));
-                if (itemModel == null) continue;
-                for (ItemOverride o : itemModel.getOverrides()) {
-                    if (!matchesSub(o.getModel(), name) || !done.add(o.getModel() + "|" + name)) continue;
-                    if (marker == null) marker = loadCitModel(sub.getValue(), true);
-                    if (marker != null) m.getOverrides().add(new ItemOverride(marker, o.getPredicates().toList()));
-                }
-            }
+        for (Map.Entry<ItemOverride, ResourceLocation> e : subModels(item, subs).entrySet()) {
+            ResourceLocation marker = loadCitModel(e.getValue(), true);
+            if (marker == null) continue;
+            List<ItemOverride.Predicate> when = e.getKey().getPredicates().toList();
+            // The item's own model: lowest priority, applies when no other override does.
+            if (when.isEmpty()) m.getOverrides().add(0, new ItemOverride(marker, when));
+            else m.getOverrides().add(new ItemOverride(marker, when));
         }
+    }
+
+    /** The parts of an item's model (itself without predicates, then its overrides) that {@code subs} replaces, with the files to use. */
+    private Map<ItemOverride, ResourceLocation> subModels(Item item, Map<String, ResourceLocation> subs) {
+        Map<ItemOverride, ResourceLocation> out = new LinkedHashMap<>(); // ItemOverride has identity equality
+        ResourceLocation id = BuiltInRegistries.ITEM.getKey(item);
+        List<ItemOverride> parts = new ArrayList<>();
+        parts.add(new ItemOverride(Mc.id(id.getNamespace(), "item/" + id.getPath()), List.of()));
+        BlockModel own = readModel(itemModelFile(item));
+        if (own != null) parts.addAll(own.getOverrides());
+        for (ItemOverride part : parts)
+            for (Map.Entry<String, ResourceLocation> sub : subs.entrySet())
+                if (matchesSub(part.getModel(), subModelName(sub.getKey()))) out.put(part, sub.getValue());
+        return out;
+    }
+
+    private static String subModelName(String key) {
+        return switch (key) {
+            case "bow_standby" -> "bow";
+            case "crossbow_standby" -> "crossbow";
+            case "potion_bottle_drinkable" -> "potion";
+            case "potion_bottle_splash" -> "splash_potion";
+            case "potion_bottle_lingering" -> "lingering_potion";
+            default -> key;
+        };
     }
 
     private static boolean matchesSub(ResourceLocation model, String name) {
@@ -912,13 +1031,13 @@ final class CitLoader {
         try {
             BlockModel m = readModel(file, true);
             if (m == null) return null;
-            for (Map.Entry<String, Either<Material, String>> e : m.textureMap.entrySet()) {
+            for (Map.Entry<String, Either<Material, String>> e : textures(m).entrySet()) {
                 if (e.getValue().left().isEmpty()) continue;
                 ResourceLocation png = resolveTexture(file, e.getValue().left().get().texture());
                 if (png != null) e.setValue(material(png));
             }
-            ResourceLocation parent = m.getParentLocation();
-            if (parent != null) ((BlockModelAccessor) m).freshcit$setParent(resolveModelRef(file, parent));
+            ResourceLocation parent = parent(m);
+            if (parent != null) ((BlockModelAccessor) m).freshcit$parent(resolveModelRef(file, parent));
             m.getOverrides().replaceAll(o -> {
                 ResourceLocation r = resolveModelRef(file, o.getModel());
                 return r.equals(o.getModel()) ? o : new ItemOverride(r, o.getPredicates().toList());
@@ -940,9 +1059,9 @@ final class CitLoader {
         if (p.startsWith("./") || p.startsWith("../") || p.startsWith("~/")) {
             file = find(relative(modelFile, p + ".json"));
         } else {
-            ResourceLocation std = find(modelFile(new ResourceLocation(ref.getNamespace(), p)));
+            ResourceLocation std = find(modelFile(Mc.id(ref.getNamespace(), p)));
             // A normal model: refer to it by model id (models/x/y.json -> x/y), in whatever case the file has.
-            if (std != null) return new ResourceLocation(std.getNamespace(), std.getPath().substring(7, std.getPath().length() - 5));
+            if (std != null) return Mc.id(std.getNamespace(), std.getPath().substring(7, std.getPath().length() - 5));
             file = find(ResourceLocation.tryBuild(ref.getNamespace(), p + ".json"));
             if (file == null) file = find(relative(modelFile, p + ".json"));
         }

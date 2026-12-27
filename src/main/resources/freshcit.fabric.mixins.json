@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.solarbiscuit.freshcit.mixin.fabric",
+  "compatibilityLevel": "JAVA_${java_version}",${mixin_refmap}
+  "client": [
+    "HumanoidArmorLayerMixin",
+    "ModelManagerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

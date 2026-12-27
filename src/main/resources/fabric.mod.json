@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${mod_version}",
+  "name": "${mod_name}",
+  "description": "${mod_description}",
+  "authors": ["${mod_authors}"],
+  "contact": {
+    "sources": "https://github.com/SolarBiscuit/freshcit"
+  },
+  "license": "${mod_license}",
+  "icon": "logo.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.solarbiscuit.freshcit.platform.fabric.FreshCITFabric"]
+  },
+  "mixins": ["freshcit.mixins.json", "freshcit.fabric.mixins.json"],
+  "accessWidener": "freshcit.accesswidener",
+  "depends": {
+    "minecraft": "${minecraft_version_range}",
+    "fabricloader": ">=0.15.6",
+    "java": ">=${java_version}",
+    "fabric-model-loading-api-v1": "*"
+  }
+}
