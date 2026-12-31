@@ -1,5 +1,7 @@
 package com.solarbiscuit.freshcit.dev;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.solarbiscuit.freshcit.FreshCIT;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -9,19 +11,20 @@ import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.entity.ItemRenderer;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.resources.model.BakedModel;
+import net.minecraft.server.packs.resources.ReloadInstance;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import org.lwjgl.opengl.GL11;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,30 +32,38 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Dev only (excluded from release jars). With -Dfreshcit.bench=<label>, measures CIT costs on the title screen, writes
- * run/bench-<label>.txt and quits. Run once per configuration (vanilla, CIT Reforged, FreshCIT) for 1:1 numbers.
+ * bench-<label>.json in the game folder and quits. tools/bench.py starts it once per configuration and round.
+ *
+ * Fields are found by type, not by name, so that this also works in a real install, where names are SRG or intermediary.
  */
 public final class Bench {
     private static final com.sun.management.ThreadMXBean TMX = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
-    private static final Map<String, String> OUT = new LinkedHashMap<>();
+    private static final JsonObject OUT = new JsonObject(), TIMES = new JsonObject();
     private static final Set<Object> SEEN = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-    private static int tick, reloads;
-    private static long reloadStart;
-    private static CompletableFuture<Void> reload;
     private static final List<Double> RELOAD_MS = new ArrayList<>();
-    private static long sink;
-    /** -PbenchQuick: only the render grids, no per-call figures and no reloads (about a minute per launch, start included). */
+    /** Only the drawing grids: no per-call figures and no reloads. */
     private static final boolean QUICK = Boolean.getBoolean("freshcit.bench.quick");
+    private static final int GRID_WARMUP_MS = Integer.getInteger("freshcit.bench.warmup", 2500), CALL_WARMUP_MS = 400, CYCLES = Integer.getInteger("freshcit.bench.cycles", 15);
+    private static final List<Metric> GROUP = new ArrayList<>();
+    private static final int BATCH_MS = 80, RELOADS = QUICK ? 0 : Integer.getInteger("freshcit.bench.reloads", 8);
+    private static int tick;
+    private static long sink, started = System.nanoTime();
+    private static boolean done;
+    private static CompletableFuture<Void> reload;
 
     public static void init() {
-        // Not FreshCIT's own tick hook: baseline runs (-PwithoutMod) leave its mixins out.
+        // Not FreshCIT's own tick hook: baseline runs leave its mixins out.
         Thread timer = new Thread(() -> {
             try {
-                while (true) {
+                while (!done) {
                     Thread.sleep(50);
                     Minecraft mc = Minecraft.getInstance();
                     if (mc != null) mc.submit(() -> step(mc)).join();
                 }
             } catch (InterruptedException ignored) {
+            } catch (Throwable t) {
+                FreshCIT.LOG.error("[bench] failed", t);
+                Minecraft.getInstance().execute(Minecraft.getInstance()::stop);
             }
         }, "FreshCIT bench");
         timer.setDaemon(true);
@@ -63,47 +74,118 @@ public final class Bench {
         long run(int n);
     }
 
-    /** Median ns/op and bytes/op over {@code reps} runs of {@code n} operations, after warm-up. */
-    private static void measure(String name, int n, int reps, Op op) {
-        for (int i = 0; i < 3; i++) sink ^= op.run(n);
-        double[] ns = new double[reps], bytes = new double[reps];
-        for (int r = 0; r < reps; r++) {
-            long a0 = TMX.getCurrentThreadAllocatedBytes(), t0 = System.nanoTime();
-            sink ^= op.run(n);
-            long t1 = System.nanoTime(), a1 = TMX.getCurrentThreadAllocatedBytes();
-            ns[r] = (t1 - t0) / (double) n;
-            bytes[r] = (a1 - a0) / (double) n;
+    /** One operation of a group: how many make a batch, and what the batches measured. */
+    private static final class Metric {
+        final String name;
+        final Op op;
+        final double[] ns = new double[CYCLES], bytes = new double[CYCLES];
+        int n = 1;
+
+        Metric(String name, Op op) {
+            this.name = name;
+            this.op = op;
         }
-        Arrays.sort(ns);
-        Arrays.sort(bytes);
-        OUT.put(name + ".ns", String.format("%.1f", ns[reps / 2]));
-        OUT.put(name + ".bytes", String.format("%.1f", bytes[reps / 2]));
+
+        long batch() {
+            long t = System.nanoTime();
+            sink ^= op.run(n);
+            return Math.max(1, System.nanoTime() - t);
+        }
+    }
+
+    private static void add(String name, Op op) {
+        GROUP.add(new Metric(name, op));
+    }
+
+    /**
+     * Median time and allocation of each operation of the group. The operations take turns, {@code CYCLES} batches each, so
+     * that a late recompilation or a slow moment of the PC hits all of them and not one. Before that they take turns for
+     * {@code warmupMs} each, which also finds the batch size: measured on warm code, or it comes out far too small.
+     */
+    private static void measureGroup(int warmupMs) {
+        for (long begin = System.nanoTime(); System.nanoTime() - begin < GROUP.size() * warmupMs * 1_000_000L; )
+            for (Metric m : GROUP) {
+                long took = m.batch();
+                m.n = (int) Math.max(1, Math.min(m.n * 8L, Math.round(m.n * (BATCH_MS * 1e6 / took))));
+            }
+        for (int c = 0; c < CYCLES; c++)
+            for (Metric m : GROUP) {
+                GL11.glFinish(); // what the driver still has to do for the batch before is not this one's
+                long a0 = TMX.getCurrentThreadAllocatedBytes(), t0 = System.nanoTime();
+                sink ^= m.op.run(m.n);
+                long t1 = System.nanoTime(), a1 = TMX.getCurrentThreadAllocatedBytes();
+                m.ns[c] = (t1 - t0) / (double) m.n;
+                m.bytes[c] = (a1 - a0) / (double) m.n;
+            }
+        for (Metric m : GROUP) {
+            JsonObject o = new JsonObject();
+            o.addProperty("ns", round(median(m.ns)));
+            o.addProperty("bytes", round(median(m.bytes)));
+            o.addProperty("n", m.n);
+            JsonArray series = new JsonArray();
+            for (double v : m.ns) series.add(round(v));
+            o.add("series", series);
+            TIMES.add(m.name, o);
+        }
+        GROUP.clear();
+    }
+
+    private static double median(double[] values) {
+        double[] v = values.clone();
+        Arrays.sort(v);
+        return v[v.length / 2];
+    }
+
+    private static double round(double v) {
+        return Math.round(v * 10) / 10.0;
     }
 
     private static void step(Minecraft mc) {
-        if (!(mc.screen instanceof TitleScreen) || mc.getOverlay() != null) return;
-        tick++;
-        if (tick == 60) runCpu(mc);
-        if (QUICK && tick == 70) reloads = 3;
-        if (tick >= 70 && reloads < 3) {
-            if (reload == null) {
-                reloadStart = System.nanoTime();
-                reload = mc.reloadResourcePacks();
-            } else if (reload.isDone()) {
-                RELOAD_MS.add((System.nanoTime() - reloadStart) / 1e6);
-                reload = null;
-                reloads++;
-                renderGrid(mc, testGrid()); // let lazily created glint buffers appear after every reload
-                trackBuffers(mc, "after_reload_" + reloads);
+        if (done || !(mc.screen instanceof TitleScreen)) return;
+        if (reload != null) {
+            if (!reload.isDone()) return;
+            reload = null;
+            mc.setOverlay(null); // the loading screen would fade out for two more seconds
+            renderGrid(mc, testGrid()); // let lazily created glint buffers appear after every reload
+            trackBuffers(mc, "after_reload_" + RELOAD_MS.size());
+        } else if (mc.getOverlay() != null || ++tick < 40) {
+            return;
+        } else if (tick == 40) {
+            OUT.addProperty("title_screen_s", round((System.nanoTime() - started) / 1e9));
+            runGrids(mc, mc.getItemRenderer());
+            if (!QUICK) runCalls(mc.getItemRenderer());
+        }
+        if (RELOAD_MS.size() < RELOADS) startReload(mc);
+        else finish(mc);
+    }
+
+    /**
+     * What F3+T does, timed until every listener is done. Not until the game's own future: the loading screen completes
+     * that one a second after the start at the earliest, and closes two seconds later, however fast the reload was.
+     */
+    private static void startReload(Minecraft mc) {
+        long t0 = System.nanoTime();
+        CompletableFuture<Void> shown = mc.reloadResourcePacks();
+        CompletableFuture<?> work = find(mc.getOverlay(), ReloadInstance.class).done().thenRun(() -> {
+            double ms = (System.nanoTime() - t0) / 1e6;
+            synchronized (RELOAD_MS) {
+                RELOAD_MS.add(round(ms));
             }
-        }
-        if (reloads == 3 && reload == null && tick < 100000) {
-            tick = 100000;
-            OUT.put("reload.ms", RELOAD_MS.toString());
-            atlas(mc);
-            write(mc);
-            mc.stop();
-        }
+        });
+        reload = CompletableFuture.allOf(shown, work);
+    }
+
+    private static void finish(Minecraft mc) {
+        done = true;
+        JsonArray ms = new JsonArray();
+        RELOAD_MS.forEach(ms::add);
+        OUT.add("reload_ms", ms);
+        atlas(mc);
+        OUT.addProperty("gpu", GL11.glGetString(GL11.GL_RENDERER) + ", " + GL11.glGetString(GL11.GL_VERSION));
+        OUT.addProperty("java", System.getProperty("java.vm.version"));
+        OUT.addProperty("total_s", round((System.nanoTime() - started) / 1e9));
+        write(mc);
+        mc.stop();
     }
 
     private static ItemStack[] testGrid() {
@@ -146,43 +228,34 @@ public final class Bench {
         return grid.length;
     }
 
-    private static void runCpu(Minecraft mc) {
-        ItemRenderer ir = mc.getItemRenderer();
-        ItemStack excalibur = testGrid()[0];
-        ItemStack plainSword = new ItemStack(Items.DIAMOND_SWORD);
-        ItemStack stick = new ItemStack(Items.STICK);
+    private static void runCalls(ItemRenderer ir) {
+        ItemStack excalibur = testGrid()[0], plainSword = new ItemStack(Items.DIAMOND_SWORD), stick = new ItemStack(Items.STICK);
         ItemStack[] keep = new ItemStack[4096];
-
-        if (!QUICK) runCalls(ir, excalibur, plainSword, stick, keep);
-        runGrids(mc, ir);
-    }
-
-    private static void runCalls(ItemRenderer ir, ItemStack excalibur, ItemStack plainSword, ItemStack stick, ItemStack[] keep) {
-        measure("itemstack_new", 1_000_000, 5, n -> {
+        add("itemstack_new", n -> {
             for (int i = 0; i < n; i++) keep[i & 4095] = new ItemStack(Items.DIAMOND_SWORD);
             return keep[0].getCount();
         });
-        measure("itemstack_copy_named", 500_000, 5, n -> {
+        add("itemstack_copy_named", n -> {
             for (int i = 0; i < n; i++) keep[i & 4095] = excalibur.copy();
             return keep[0].getCount();
         });
-        measure("getModel_cached_cit_match", 1_000_000, 5, n -> {
+        add("getModel_cached_cit_match", n -> {
             long h = 0;
             for (int i = 0; i < n; i++) h += System.identityHashCode(ir.getModel(excalibur, null, null, 0));
             return h;
         });
-        measure("getModel_cached_cit_nomatch", 1_000_000, 5, n -> {
+        add("getModel_cached_cit_nomatch", n -> {
             long h = 0;
             for (int i = 0; i < n; i++) h += System.identityHashCode(ir.getModel(plainSword, null, null, 0));
             return h;
         });
-        measure("getModel_item_without_cits", 1_000_000, 5, n -> {
+        add("getModel_item_without_cits", n -> {
             long h = 0;
             for (int i = 0; i < n; i++) h += System.identityHashCode(ir.getModel(stick, null, null, 0));
             return h;
         });
         // Cold: a brand-new stack every time (like stacks re-sent by a server), net of the copy itself.
-        measure("getModel_cold_cit_match_incl_copy", 200_000, 5, n -> {
+        add("getModel_cold_cit_match_incl_copy", n -> {
             long h = 0;
             for (int i = 0; i < n; i++) {
                 ItemStack s = excalibur.copy();
@@ -191,7 +264,7 @@ public final class Bench {
             }
             return h;
         });
-        measure("getModel_cold_nomatch_incl_copy", 200_000, 5, n -> {
+        add("getModel_cold_nomatch_incl_copy", n -> {
             long h = 0;
             for (int i = 0; i < n; i++) {
                 ItemStack s = plainSword.copy();
@@ -200,25 +273,26 @@ public final class Bench {
             }
             return h;
         });
-        measure("itemstack_copy_plain", 200_000, 5, n -> {
+        add("itemstack_copy_plain", n -> {
             for (int i = 0; i < n; i++) keep[i & 4095] = plainSword.copy();
             return keep[0].getCount();
         });
+        measureGroup(CALL_WARMUP_MS);
     }
 
     private static void runGrids(Minecraft mc, ItemRenderer ir) {
         ItemStack[] cit = testGrid(), plain = plainGrid(), glint = glintGrid();
-        measure("render_grid36_cit_mix", 2000, 5, n -> {
+        add("render_grid36_cit_mix", n -> {
             long c = 0;
             for (int i = 0; i < n; i++) c += renderGrid(mc, cit);
             return c;
         });
-        measure("render_grid36_plain", 2000, 5, n -> {
+        add("render_grid36_plain", n -> {
             long c = 0;
             for (int i = 0; i < n; i++) c += renderGrid(mc, plain);
             return c;
         });
-        measure("render_grid36_enchanted_2glints", 2000, 5, n -> {
+        add("render_grid36_enchanted_2glints", n -> {
             long c = 0;
             for (int i = 0; i < n; i++) c += renderGrid(mc, glint);
             return c;
@@ -234,7 +308,7 @@ public final class Bench {
             };
             swords[i] = Dev.stack("iron_sword", Dev.nameTag(name));
         }
-        measure("render_grid36_named_swords_ticking", 2000, 5, n -> {
+        add("render_grid36_named_swords_ticking", n -> {
             long c = 0;
             for (int i = 0; i < n; i++) {
                 com.solarbiscuit.freshcit.CitManager.clientTick();
@@ -242,6 +316,7 @@ public final class Bench {
             }
             return c;
         });
+        measureGroup(GRID_WARMUP_MS);
         trackBuffers(mc, "after_startup");
 
         // Correctness: CIT models that actually changed the item, and how many of those show the missing texture.
@@ -260,10 +335,10 @@ public final class Bench {
                 if (isMissing(m)) missing++;
             }
         }
-        OUT.put("cit_books_applied", books + "/" + enchantments.size());
-        OUT.put("cit_testpack_items_applied", applied + "/6");
-        OUT.put("cit_models_with_missing_texture", String.valueOf(missing));
-        OUT.put("sink", String.valueOf(sink & 1));
+        OUT.addProperty("cit_books_applied", books);
+        OUT.addProperty("cit_books", enchantments.size());
+        OUT.addProperty("cit_items_applied", applied);
+        OUT.addProperty("cit_models_missing_texture", missing);
     }
 
     private static boolean isMissing(BakedModel m) {
@@ -273,48 +348,54 @@ public final class Bench {
 
     /** Native vertex buffers: every one ever registered as fixed, and those dropped (never freed). */
     private static void trackBuffers(Minecraft mc, String when) {
-        try {
-            Field f = MultiBufferSource.BufferSource.class.getDeclaredField("fixedBuffers");
-            f.setAccessible(true);
-            Map<?, ?> fixed = (Map<?, ?>) f.get(mc.renderBuffers().bufferSource());
-            Set<Object> live = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            live.addAll(fixed.values());
-            SEEN.addAll(live);
-            long leaked = 0;
-            int leakedCount = 0;
-            for (Object b : SEEN)
-                if (!live.contains(b)) {
-                    leakedCount++;
-                    leaked += Dev.capacity(b);
-                }
-            OUT.put("fixed_buffers." + when, fixed.size() + " live, " + leakedCount + " orphaned, " + leaked + " bytes orphaned native");
-        } catch (ReflectiveOperationException e) {
-            OUT.put("fixed_buffers." + when, "n/a " + e);
-        }
+        Map<?, ?> fixed = find(mc.renderBuffers().bufferSource(), Map.class); // the first map is fixedBuffers in both versions
+        Set<Object> live = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        live.addAll(fixed.values());
+        SEEN.addAll(live);
+        long bytes = 0;
+        int count = 0;
+        for (Object b : SEEN)
+            if (!live.contains(b)) {
+                count++;
+                bytes += Dev.capacity(b);
+            }
+        JsonObject o = new JsonObject();
+        o.addProperty("live", fixed.size());
+        o.addProperty("orphaned", count);
+        o.addProperty("orphaned_bytes", bytes);
+        OUT.add("buffers_" + when, o);
     }
 
     private static void atlas(Minecraft mc) {
         TextureAtlas a = mc.getModelManager().getAtlas(TextureAtlas.LOCATION_BLOCKS);
+        OUT.addProperty("block_atlas_sprites", find(a, Map.class).size());
+    }
+
+    /** The first field of the type in the object's class or its parents. */
+    private static <T> T find(Object owner, Class<T> type) {
         try {
-            Field w = TextureAtlas.class.getDeclaredField("width"), h = TextureAtlas.class.getDeclaredField("height"), names = TextureAtlas.class.getDeclaredField("texturesByName");
-            w.setAccessible(true);
-            h.setAccessible(true);
-            names.setAccessible(true);
-            OUT.put("block_atlas", w.getInt(a) + "x" + h.getInt(a) + ", " + ((Map<?, ?>) names.get(a)).size() + " sprites");
-        } catch (ReflectiveOperationException e) {
-            OUT.put("block_atlas", "n/a");
+            for (Class<?> c = owner.getClass(); c != null; c = c.getSuperclass())
+                for (Field f : c.getDeclaredFields())
+                    if (type.isAssignableFrom(f.getType()) && !Modifier.isStatic(f.getModifiers())) {
+                        f.setAccessible(true);
+                        return type.cast(f.get(owner));
+                    }
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
         }
+        throw new IllegalStateException("no " + type.getName() + " in " + owner.getClass().getName());
     }
 
     private static void write(Minecraft mc) {
         String label = System.getProperty("freshcit.bench");
-        StringBuilder sb = new StringBuilder("config=" + label + "\n");
-        OUT.forEach((k, v) -> sb.append(k).append('=').append(v).append('\n'));
+        OUT.addProperty("label", label);
+        OUT.addProperty("sink", sink & 1);
+        OUT.add("times", TIMES);
         try {
-            Files.writeString(Path.of(mc.gameDirectory.getPath(), "bench-" + label + ".txt"), sb.toString());
+            Files.writeString(mc.gameDirectory.toPath().resolve("bench-" + label + ".json"), OUT.toString());
         } catch (IOException e) {
-            FreshCIT.LOG.error("bench write failed", e);
+            FreshCIT.LOG.error("[bench] write failed", e);
         }
-        FreshCIT.LOG.info("[bench]\n{}", sb);
+        FreshCIT.LOG.info("[bench] finished {}", label);
     }
 }

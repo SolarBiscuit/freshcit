@@ -2,6 +2,16 @@
 
 One commit message per built version, newest first, ready to paste. Nothing here is committed automatically.
 
+## 2026-12-31, no new version (the release jars are the same)
+
+```
+Measure FreshCIT 1.1.2 against vanilla and CIT Reforged, on real installs
+
+- README: new benchmark pictures and alt texts, all from one results file
+- Reload time is now the reload itself; the old figure was the loading screen's fade
+- Bench: figures take turns after a shared warm-up, find fields by type (works outside development), write JSON
+```
+
 ## 1.1.2 (2026-12-29)
 
 ```

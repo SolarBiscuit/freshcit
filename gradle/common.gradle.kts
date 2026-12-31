@@ -18,7 +18,7 @@ val devJar = has("devJar")
 configure<BasePluginExtension> { archivesName = if (devJar) "$modId-dev" else modId }
 configure<JavaPluginExtension> { toolchain.languageVersion = JavaLanguageVersion.of(javaVersion) }
 
-// Dev runs. -PselfTest: the in-game self-test. -Pbench=<label> [-PbenchQuick]: writes run/<target>/bench-<label>.txt.
+// Dev runs. -PselfTest: the in-game self-test. -Pbench=<label> [-PbenchQuick]: writes run/<target>/bench-<label>.json (normally through tools/bench.py).
 extra["devProperties"] = buildMap {
     if (has("selfTest")) put("$modId.selftest", "true")
     if (has("bench")) put("$modId.bench", prop("bench"))

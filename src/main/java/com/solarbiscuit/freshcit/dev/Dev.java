@@ -31,6 +31,7 @@ import com.solarbiscuit.freshcit.compat.Mc;
 //?}
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.util.List;
 
@@ -115,16 +116,27 @@ final class Dev {
                 /*? if >=1.21 {*//*, mc.screen*//*?}*/);
     }
 
-    /** Native bytes held by a vertex buffer (BufferBuilder on 1.20.1, ByteBufferBuilder on 1.21). */
-    static long capacity(Object builder) throws ReflectiveOperationException {
-        //? if >=1.21 {
-        /*Field f = builder.getClass().getDeclaredField("capacity");
-        f.setAccessible(true);
-        return f.getInt(builder);
-        *///?} else {
-        Field f = builder.getClass().getDeclaredField("buffer");
-        f.setAccessible(true);
-        return ((ByteBuffer) f.get(builder)).capacity();
-        //?}
+    /**
+     * Native bytes held by a vertex buffer: the size of BufferBuilder's ByteBuffer on 1.20.1, ByteBufferBuilder's first int
+     * (capacity) on 1.21. By type, because real installs have other field names.
+     */
+    static long capacity(Object builder) {
+        try {
+            for (Field f : builder.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                //? if >=1.21 {
+                /*if (f.getType() != int.class) continue;
+                f.setAccessible(true);
+                return f.getInt(builder);
+                *///?} else {
+                if (f.getType() != ByteBuffer.class) continue;
+                f.setAccessible(true);
+                return ((ByteBuffer) f.get(builder)).capacity();
+                //?}
+            }
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+        throw new IllegalStateException("no buffer in " + builder.getClass().getName());
     }
 }

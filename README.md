@@ -19,19 +19,19 @@ All four are built from the same source and have the same features.
 ## Performance
 
 <p align="center">
-  <img src=".github/readme/freshcit-calls.png" alt="Per-call costs of vanilla, CIT Reforged and FreshCIT. Getting a model when a CIT matches: 11.3, 256.4 and 20.2 ns, and 16, 592 and 16 bytes. New item stack: 46.8, 67.0 and 44.7 ns, and 264, 472 and 264 bytes." width="85%">
+  <img src=".github/readme/freshcit-calls.png" alt="Per-call costs of vanilla, CIT Reforged and FreshCIT. Getting a model when a CIT matches: 12.6, 269.9 and 22.8 ns, and 16, 568 and 0 bytes. New item stack: 39.6, 55.7 and 37.8 ns, and 264, 472 and 264 bytes." width="85%">
 </p>
 
 <p align="center">
-  <img src=".github/readme/freshcit-inventory.png" alt="Time to draw a 36-item inventory screen with vanilla, CIT Reforged and FreshCIT. Plain items: 310.7, 329.7 and 310.3 microseconds. Enchanted items: 971.8, 1728.9 and 1689.9. CIT items: 686.7, 466.5 (drawn with the missing texture) and 656.7." width="85%">
+  <img src=".github/readme/freshcit-inventory.png" alt="Time to draw a 36-item inventory screen with vanilla, CIT Reforged and FreshCIT. Plain items: 213, 224 and 220 microseconds. Enchanted items: 683, 1289 and 1207. CIT items: 506, 317 (drawn with the missing texture) and 491." width="85%">
 </p>
 
 <p align="center">
-  <img src=".github/readme/freshcit-loaders.png" alt="The same screen without and with FreshCIT 1.1.0. Plain items: Forge 1.20.1 216 and 216 microseconds, Fabric 1.20.1 192 and 197, Fabric 1.21.1 137 and 143, NeoForge 1.21.1 164 and 163." width="85%">
+  <img src=".github/readme/freshcit-loaders.png" alt="The same screen without and with FreshCIT 1.1.2. Plain items: Forge 1.20.1 213 and 220 microseconds, Fabric 1.20.1 190 and 194, Fabric 1.21.1 147 and 152, NeoForge 1.21.1 162 and 167." width="85%">
 </p>
 
 <p align="center">
-  <img src=".github/readme/freshcit-reload.png" alt="Resource reload with vanilla, CIT Reforged and FreshCIT. CIT textures shown as missing: 45 of 45 with CIT Reforged, 0 of 45 with FreshCIT. Memory leaked per reload: 0, 4,215,808 and 0 bytes. Reload time: 3053, 3045 and 3053 ms." width="85%">
+  <img src=".github/readme/freshcit-reload.png" alt="Resource reload with vanilla, CIT Reforged and FreshCIT. CIT textures shown as missing: 45 of 45 with CIT Reforged, 0 of 45 with FreshCIT. Memory leaked per reload: 0, 4,215,808 and 0 bytes. Reload time: 479, 512 and 478 ms." width="85%">
 </p>
 
 ## Supported format
