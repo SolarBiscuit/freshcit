@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/readme/freshcit-banner.png" alt="FreshCIT: Custom Item Textures for Forge, Fabric and NeoForge" width="100%">
+</p>
+
 # FreshCIT
 
 Custom Item Textures (the MCPatcher/OptiFine CIT resource pack format) for Minecraft 1.20.1 and 1.21.1. Client only:
@@ -11,6 +15,24 @@ install it on clients; servers do not need it, and a server that has it anyway l
 | 1.21.1 | NeoForge 21.1.62+ | `freshcit-<version>-mc1.21.1-neoforge.jar` | |
 
 All four are built from the same source and have the same features.
+
+## Performance
+
+<p align="center">
+  <img src=".github/readme/freshcit-calls.png" alt="Per-call costs of vanilla, CIT Reforged and FreshCIT. Getting a model when a CIT matches: 11.3, 256.4 and 20.2 ns, and 16, 592 and 16 bytes. New item stack: 46.8, 67.0 and 44.7 ns, and 264, 472 and 264 bytes." width="85%">
+</p>
+
+<p align="center">
+  <img src=".github/readme/freshcit-inventory.png" alt="Time to draw a 36-item inventory screen with vanilla, CIT Reforged and FreshCIT. Plain items: 310.7, 329.7 and 310.3 microseconds. Enchanted items: 971.8, 1728.9 and 1689.9. CIT items: 686.7, 466.5 (drawn with the missing texture) and 656.7." width="85%">
+</p>
+
+<p align="center">
+  <img src=".github/readme/freshcit-loaders.png" alt="The same screen without and with FreshCIT 1.1.0. Plain items: Forge 1.20.1 216 and 216 microseconds, Fabric 1.20.1 192 and 197, Fabric 1.21.1 137 and 143, NeoForge 1.21.1 164 and 163." width="85%">
+</p>
+
+<p align="center">
+  <img src=".github/readme/freshcit-reload.png" alt="Resource reload with vanilla, CIT Reforged and FreshCIT. CIT textures shown as missing: 45 of 45 with CIT Reforged, 0 of 45 with FreshCIT. Memory leaked per reload: 0, 4,215,808 and 0 bytes. Reload time: 3053, 3045 and 3053 ms." width="85%">
+</p>
 
 ## Supported format
 

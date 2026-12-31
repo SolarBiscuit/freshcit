@@ -2,6 +2,19 @@
 
 One commit message per built version, newest first, ready to paste. Nothing here is committed automatically.
 
+## 1.1.2 (2026-12-29)
+
+```
+FreshCIT 1.1.2: fewer reads and log lines while packs load
+
+- Keep the text of model files several CITs use (at most 16 million characters, for one load) instead of opening them per CIT
+- Look up cit.properties through the game's namespaces, so zip packs are not scanned for theirs
+- Read .properties and model files through one reused buffer
+- One debug entry per pack for unknown ids; model mistakes are logged once per reload
+- Report model_reads and model_reads_max, with a self-test check
+- README: banner, and the benchmark results as pictures
+```
+
 ## 1.1.1 (2026-12-24)
 
 ```

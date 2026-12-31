@@ -28,18 +28,18 @@ import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.Reader;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -67,6 +67,7 @@ final class CitLoader {
         final int cap, method;
         final float fade;
         int skipped; // properties files with a mistake that kept them from loading
+        int modelReads, modelReadsMax; // model files opened, and the most often one file was
 
         Result(ResourceManager rm, List<Cit> cits, Map<ResourceLocation, BlockModel> models, Set<ResourceLocation> roots,
                Map<ResourceLocation, Resource> sprites, Map<String, String> global) {
@@ -104,8 +105,8 @@ final class CitLoader {
     private final Map<ResourceLocation, BlockModel> models = new HashMap<>();
     private final Map<ResourceLocation, ResourceLocation> sharedModels = new HashMap<>();
     private final Map<ResourceLocation, Resource> sprites = new LinkedHashMap<>();
-    // Unknown ids per pack (item or enchantment id -> occurrences), logged once per pack at the end.
-    private final Map<String, Map<String, Integer>> unknownItems = new LinkedHashMap<>(), unknownEnchantments = new LinkedHashMap<>();
+    // Unknown ids per pack (item or enchantment id -> the files naming it), logged once per pack at the end.
+    private final Map<String, Map<String, List<ResourceLocation>>> unknownItems = new LinkedHashMap<>(), unknownEnchantments = new LinkedHashMap<>();
     private String currentPack; // pack of the CIT being parsed: the only place capitalised paths are looked up
     private Map<String, PackResources> packsById;
     private final Map<ResourceLocation, Map<String, Either<Material, String>>> chainCache = new HashMap<>();
@@ -113,6 +114,8 @@ final class CitLoader {
     private final Set<ResourceLocation> roots = new LinkedHashSet<>();
     private int markers;
     private final boolean[] typeOn; // indexed by Cit type
+    private final TextReader reader = new TextReader();
+    private final Set<String> warned = new HashSet<>(); // see warnOnce
 
     private CitLoader(ResourceManager rm, boolean[] switches) {
         this.rm = rm;
@@ -145,7 +148,7 @@ final class CitLoader {
                 String pack = e.getValue().sourcePackId();
                 currentPack = pack;
                 try (InputStream in = e.getValue().open()) {
-                    List<Cit> parsed = parseCit(Props.read(id, pack, in));
+                    List<Cit> parsed = parseCit(Props.read(id, pack, reader.read(in)));
                     if (!parsed.isEmpty()) {
                         cits.addAll(parsed);
                         packs.add(pack);
@@ -167,7 +170,27 @@ final class CitLoader {
                 failed > 0 ? " (" + failed + " skipped, see warnings)" : "");
         Result result = new Result(rm, cits, models, roots, sprites, global);
         result.skipped = failed;
+        for (int n : modelReads.values()) {
+            result.modelReads += n;
+            result.modelReadsMax = Math.max(result.modelReadsMax, n);
+        }
         return result;
+    }
+
+    /** Reads whole files as UTF-8 text through one buffer, so the many small files of a pack don't each allocate their own. */
+    static final class TextReader {
+        private byte[] buffer = new byte[1 << 14];
+
+        String read(InputStream in) throws IOException {
+            int n = 0;
+            while ((n += in.readNBytes(buffer, n, buffer.length - n)) == buffer.length) buffer = Arrays.copyOf(buffer, n * 2);
+            return new String(buffer, 0, n, StandardCharsets.UTF_8);
+        }
+    }
+
+    /** For mistakes in a model file, which every CIT using that model would report again. */
+    private void warnOnce(String msg, Object... args) {
+        if (warned.add(msg + Arrays.toString(args))) FreshCIT.warn(msg, args);
     }
 
     // ------------------------------------------------------------------------------------------------ properties
@@ -183,19 +206,15 @@ final class CitLoader {
             this.pack = pack;
         }
 
-        static Props read(ResourceLocation id, String pack, InputStream in) throws IOException {
+        static Props read(ResourceLocation id, String pack, String text) {
             Props p = new Props(id, pack);
-            BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-            String line;
-            boolean first = true;
-            while ((line = r.readLine()) != null) {
-                if (first && line.startsWith("\uFEFF")) line = line.substring(1); // byte order mark, from Windows editors
-                first = false;
-                line = line.stripLeading();
+            if (text.startsWith("\uFEFF")) text = text.substring(1); // byte order mark, from Windows editors
+            Iterator<String> lines = text.lines().iterator();
+            while (lines.hasNext()) {
+                String line = lines.next().stripLeading();
                 if (line.isEmpty() || line.charAt(0) == '#' || line.charAt(0) == '!') continue;
                 while (endsWithContinuation(line)) {
-                    String next = r.readLine();
-                    line = line.substring(0, line.length() - 1) + (next == null ? "" : next.stripLeading());
+                    line = line.substring(0, line.length() - 1) + (lines.hasNext() ? lines.next().stripLeading() : "");
                 }
                 p.parseLine(line.strip());
             }
@@ -289,21 +308,27 @@ final class CitLoader {
 
     private Map<String, String> loadGlobal() {
         Map<String, String> out = new HashMap<>();
+        // Most often there is none. Packs are not asked for their namespaces: zips go through all their entries for that.
+        List<ResourceLocation> ids = new ArrayList<>();
+        for (String ns : rm.getNamespaces()) {
+            for (String root : ROOTS) {
+                ResourceLocation id = ResourceLocation.tryBuild(ns, root + "/cit.properties");
+                if (id != null && rm.getResource(id).isPresent()) ids.add(id);
+            }
+        }
+        if (ids.isEmpty()) return out;
+        // Every pack's file counts; for a key in several, the highest pack wins.
         for (PackResources pack : rm.listPacks().toList()) {
-            for (String ns : pack.getNamespaces(PackType.CLIENT_RESOURCES)) {
-                for (String root : ROOTS) {
-                    ResourceLocation id = ResourceLocation.tryBuild(ns, root + "/cit.properties");
-                    if (id == null) continue;
-                    IoSupplier<InputStream> sup = pack.getResource(PackType.CLIENT_RESOURCES, id);
-                    if (sup == null) continue;
-                    try (InputStream in = sup.get()) {
-                        Props p = Props.read(id, pack.packId(), in);
-                        for (Map.Entry<String, List<String[]>> e : p.map.entrySet())
-                            for (String[] v : e.getValue())
-                                if (v[0] == null) out.put(e.getKey(), v[1]);
-                    } catch (IOException | RuntimeException ex) {
-                        FreshCIT.warn("Skipped {} from {}: {}", id, pack.packId(), ex.getMessage());
-                    }
+            for (ResourceLocation id : ids) {
+                IoSupplier<InputStream> sup = pack.getResource(PackType.CLIENT_RESOURCES, id);
+                if (sup == null) continue;
+                try (InputStream in = sup.get()) {
+                    Props p = Props.read(id, pack.packId(), reader.read(in));
+                    for (Map.Entry<String, List<String[]>> e : p.map.entrySet())
+                        for (String[] v : e.getValue())
+                            if (v[0] == null) out.put(e.getKey(), v[1]);
+                } catch (IOException | RuntimeException ex) {
+                    FreshCIT.warn("Skipped {} from {}: {}", id, pack.packId(), ex.getMessage());
                 }
             }
         }
@@ -471,17 +496,17 @@ final class CitLoader {
     }
 
     /** Packs often list items from other Minecraft versions; these are collected and logged once per pack. */
-    private void unknown(Map<String, Map<String, Integer>> into, Props p, String id) {
-        FreshCIT.LOG.debug("{} from {}: unknown id {}", p.id, p.pack, id);
-        into.computeIfAbsent(p.pack, k -> new LinkedHashMap<>()).merge(id, 1, Integer::sum);
+    private static void unknown(Map<String, Map<String, List<ResourceLocation>>> into, Props p, String id) {
+        into.computeIfAbsent(p.pack, k -> new LinkedHashMap<>()).computeIfAbsent(id, k -> new ArrayList<>()).add(p.id);
     }
 
-    private static void logUnknown(Map<String, Map<String, Integer>> byPack, String kind) {
+    private static void logUnknown(Map<String, Map<String, List<ResourceLocation>>> byPack, String kind) {
         byPack.forEach((pack, ids) -> {
-            int total = ids.values().stream().mapToInt(Integer::intValue).sum();
+            FreshCIT.LOG.debug("{}: unknown {} and the files naming them: {}", pack, kind, ids);
+            int total = ids.values().stream().mapToInt(List::size).sum();
             StringBuilder list = new StringBuilder();
-            ids.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed()).limit(8)
-                    .forEach(e -> list.append(list.length() == 0 ? "" : ", ").append(e.getKey()).append(" x").append(e.getValue()));
+            ids.entrySet().stream().sorted(Comparator.comparingInt(e -> -e.getValue().size())).limit(8)
+                    .forEach(e -> list.append(list.length() == 0 ? "" : ", ").append(e.getKey()).append(" x").append(e.getValue().size()));
             if (ids.size() > 8) list.append(", ...");
             FreshCIT.warn("{}: ignored {} references to {} {} this game doesn't have ({}), probably made for another Minecraft version. "
                     + "Those CITs still apply to the other {} they list.", pack, total, ids.size(), kind, list, kind);
@@ -761,14 +786,15 @@ final class CitLoader {
     }
 
     private final Map<ResourceLocation, JsonObject> itemJson = new HashMap<>();
+    private final Map<ResourceLocation, Integer> modelReads = new HashMap<>(); // file -> times opened, for the report
 
     private JsonObject itemJson(ResourceLocation file) {
         if (itemJson.containsKey(file)) return itemJson.get(file);
         JsonObject json = null;
         ResourceLocation at = find(file);
         if (at != null) {
-            try (Reader r = resources.get(at).openAsReader()) {
-                if (JsonParser.parseReader(r) instanceof JsonObject o) json = o;
+            try {
+                if (JsonParser.parseString(modelText(at, true)) instanceof JsonObject o) json = o;
             } catch (IOException | RuntimeException ignored) {
                 // reported when the model itself is read
             }
@@ -830,8 +856,31 @@ final class CitLoader {
         return ResourceLocation.tryBuild(modelId.getNamespace(), "models/" + modelId.getPath() + ".json");
     }
 
+    private static final int MAX_KEPT = 16_000_000; // characters; packs beyond it read some files again
+
+    private final Map<ResourceLocation, String> modelTexts = new HashMap<>();
+    private int kept; // characters in modelTexts
+
+    /**
+     * The text of a model file that {@link #find} found. {@code keep} it when other CITs may need it: they each parse their
+     * own copy to change, and a pack can have hundreds of CITs for one item.
+     */
+    private String modelText(ResourceLocation at, boolean keep) throws IOException {
+        String text = modelTexts.get(at);
+        if (text != null) return text;
+        modelReads.merge(at, 1, Integer::sum);
+        try (InputStream in = resources.get(at).open()) {
+            text = reader.read(in);
+        }
+        if (keep && text.length() <= MAX_KEPT - kept) {
+            modelTexts.put(at, text);
+            kept += text.length();
+        }
+        return text;
+    }
+
     private BlockModel readModel(ResourceLocation file) {
-        return readModel(file, false);
+        return readModel(file, false, true);
     }
 
     /**
@@ -839,32 +888,31 @@ final class CitLoader {
      * override name, retry with it lowercased, or without it when it can never be valid (Blockbench exports sometimes
      * keep a path from the author's PC). Faces that used a dropped texture show the missing texture, as in any loader.
      */
-    private BlockModel readModel(ResourceLocation file, boolean lenient) {
+    private BlockModel readModel(ResourceLocation file, boolean lenient, boolean keep) {
         ResourceLocation at = find(file);
         Resource res = at == null ? null : resources.get(at);
         if (res == null) return null;
-        try (Reader r = res.openAsReader()) {
-            return BlockModel.fromStream(r);
-        } catch (JsonParseException e) {
-            if (lenient) {
-                try (Reader r = res.openAsReader()) {
-                    JsonElement json = JsonParser.parseReader(r);
+        String text = null;
+        try {
+            text = modelText(at, keep);
+            return BlockModel.fromStream(new StringReader(text));
+        } catch (IOException | RuntimeException e) {
+            if (lenient && text != null && e instanceof JsonParseException) {
+                try {
+                    JsonElement json = JsonParser.parseString(text);
                     if (json.isJsonObject() && cleanNames(json.getAsJsonObject(), file, res.sourcePackId()))
                         return BlockModel.fromString(json.toString());
-                } catch (IOException | RuntimeException retry) {
+                } catch (RuntimeException retry) {
                     // fall through to the warning below
                 }
             }
-            FreshCIT.warn("Bad model json {} in {}: {}", file, res.sourcePackId(), e.getMessage());
-            return null;
-        } catch (IOException | RuntimeException e) {
-            FreshCIT.warn("Bad model json {} in {}: {}", file, res.sourcePackId(), e.getMessage());
+            warnOnce("Bad model json {} in {}: {}", file, res.sourcePackId(), e.getMessage());
             return null;
         }
     }
 
     /** Fixes or removes invalid resource names in a model json; returns whether anything changed. */
-    private static boolean cleanNames(JsonObject json, ResourceLocation file, String pack) {
+    private boolean cleanNames(JsonObject json, ResourceLocation file, String pack) {
         boolean changed = false;
         if (json.get("textures") instanceof JsonObject textures) {
             for (String key : new ArrayList<>(textures.keySet())) {
@@ -872,7 +920,7 @@ final class CitLoader {
                 String fixed = validName(v.getAsString());
                 if (fixed == null) {
                     textures.remove(key);
-                    FreshCIT.warn("{} in {}: dropped texture {}=\"{}\" (not a valid resource name); faces using it show the missing texture",
+                    warnOnce("{} in {}: dropped texture {}=\"{}\" (not a valid resource name); faces using it show the missing texture",
                             file, pack, key, v.getAsString());
                     changed = true;
                 } else if (!fixed.equals(v.getAsString())) {
@@ -1029,7 +1077,7 @@ final class CitLoader {
             return null;
         }
         try {
-            BlockModel m = readModel(file, true);
+            BlockModel m = readModel(file, true, !shared);
             if (m == null) return null;
             for (Map.Entry<String, Either<Material, String>> e : textures(m).entrySet()) {
                 if (e.getValue().left().isEmpty()) continue;

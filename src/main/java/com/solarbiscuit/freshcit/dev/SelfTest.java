@@ -244,6 +244,7 @@ public final class SelfTest {
         check("changed count re-tested at once", full && CitManager.itemModel(diamonds, null, null, 0) == null);
         checks107(mc);
         checks110(mc);
+        checks112();
         // A render that never reaches its RETURN hook (an exception a mod caught) leaves state open; checked next tick.
         ItemStack enchanted = Dev.stack("golden_sword", BOTH);
         Glint.renderStart(enchanted, mc.level, mc.player);
@@ -314,6 +315,13 @@ public final class SelfTest {
         checkSprite(mc, "items=scute, enchantments=sweeping", Dev.stack("scute", sweeping), "c_oldnames");
         checkSprite(mc, "items=grass, enchantments=sweeping", Dev.stack("grass", sweeping), "c_oldnames");
         checkSprite(mc, "nbt.Enchantments.0.id=minecraft:sweeping", Dev.stack("rabbit_hide", sweeping), "c_oldnames_nbt");
+    }
+
+    /** The loader opens a model file once, or twice when CITs use it both as it is and with other textures. */
+    private static void checks112() {
+        com.google.gson.JsonObject report = CitManager.report();
+        int most = report.get("model_reads_max").getAsInt();
+        check("model files read: " + report.get("model_reads") + ", one file at most " + most + " time(s)", most > 0 && most <= 2);
     }
 
     private static void shot(Minecraft mc, String name) {

@@ -1,5 +1,16 @@
 # FreshCIT changelog
 
+## 1.1.2
+Less reading and log writing while resource packs load. What is shown does not change.
+- An item's own model is opened once per reload, not once for every CIT that retextures the item. The test pack with 100 name
+  rules on iron swords opened `iron_sword.json` 100 times.
+- Looking for `cit.properties` no longer makes every zip pack go through all its files. One that a pack's `filter` section
+  hides is now ignored, like any other filtered file.
+- Items and enchantments this game doesn't have are written to `debug.log` in one entry per pack, with the files naming them,
+  instead of one line per occurrence (216 lines with nongko's pack).
+- A model file with a mistake is warned about once per reload, not once per CIT using it.
+- The state for automated tests (`freshcit:state`) also has `model_reads` and `model_reads_max`.
+
 ## 1.1.1
 - For automated tests on Forge: with RatTest Driver installed, the loaded CITs, skipped files and models with missing textures
   can be asked for as data (`freshcit:state`). Nothing changes without it, or in what is shown.

@@ -128,9 +128,9 @@ public final class CitManager {
     private static boolean renderCtxBusy;
 
     /** What the last bake found, for {@link #report}. */
-    private record Bake(int skipped, int modelsFailed, Map<String, List<String>> missing) {}
+    private record Bake(int skipped, int modelsFailed, Map<String, List<String>> missing, int modelReads, int modelReadsMax) {}
 
-    private static volatile Bake lastBake = new Bake(0, 0, Map.of());
+    private static volatile Bake lastBake = new Bake(0, 0, Map.of(), 0, 0);
 
     public static State state() {
         return state;
@@ -148,6 +148,8 @@ public final class CitManager {
         out.addProperty("reloads", generation - 1);
         out.addProperty("skipped", bake.skipped);
         out.addProperty("models_failed", bake.modelsFailed);
+        out.addProperty("model_reads", bake.modelReads);
+        out.addProperty("model_reads_max", bake.modelReadsMax);
         int faces = 0;
         for (Map.Entry<String, List<String>> e : bake.missing.entrySet()) {
             JsonArray names = new JsonArray();
@@ -212,7 +214,7 @@ public final class CitManager {
         }
         missing.forEach((pack, list) -> FreshCIT.warn("{}: {} CIT model(s) show the missing texture on some faces, "
                 + "because the pack references textures it doesn't contain: {}", pack, list.size(), list));
-        lastBake = new Bake(r.skipped, noModel, missing);
+        lastBake = new Bake(r.skipped, noModel, missing, r.modelReads, r.modelReadsMax);
         baked = new State(r);
         pending = null; // unbaked models are no longer needed
         pendingFor = null;
